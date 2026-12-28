@@ -25,6 +25,10 @@ import io.github.nihildigit.pikpak.ShareInfo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
@@ -826,14 +830,19 @@ class ShareTreeBrowser(
         onProgress: (ShareVaultProgress) -> Unit = {},
         onBatch: suspend (List<InstantFileItem>) -> Result<Int>,
     ): Result<Int> = withContext(Dispatchers.Default) {
+        val progressLock = PikoLock()
         val visitedFolders = HashSet<String>()
         var foldersScanned = 0
         var filesCollected = 0
         var filesSaved = 0
+        var latestFolderName = title
         val buffer = ArrayList<InstantFileItem>(VAULT_BATCH_NORMAL)
 
-        fun publishProgress(folderName: String) {
-            val next = ShareVaultProgress(foldersScanned, filesCollected, filesSaved, folderName)
+        fun publishProgress(folderName: String? = null) {
+            val next = withPikoLock(progressLock) {
+                if (folderName != null) latestFolderName = folderName
+                ShareVaultProgress(foldersScanned, filesCollected, filesSaved, latestFolderName)
+            }
             vaultProgress = next
             onProgress(next)
         }
@@ -845,16 +854,6 @@ class ShareTreeBrowser(
                 ancestorsByNodeId = nodesById.mapValues { it.value.ancestorIds },
                 allSelected = overrides[ROOT_ID] == true && overrides.size == 1,
             )
-        }
-
-        suspend fun flushBuffer() {
-            if (buffer.isEmpty()) return
-            currentCoroutineContext().ensureActive()
-            val batch = buffer.toList()
-            buffer.clear()
-            val savedNow = onBatch(batch).getOrThrow()
-            filesSaved += savedNow
-            publishProgress(vaultProgress?.currentFolderName.orEmpty())
         }
 
         fun currentBatchLimit(): Int = when (memoryGovernor.policy.value) {
@@ -883,35 +882,42 @@ class ShareTreeBrowser(
             val wholeSelected: Boolean,
         )
 
+        data class FolderFetchResult(
+            val task: FolderTask,
+            val discoveredSubfolders: List<FolderTask>,
+            val items: List<InstantFileItem>,
+        )
+
         publishProgress(title)
         try {
             runSuspendCatching {
-                val queue = ArrayDeque<FolderTask>()
-                queue.addLast(
-                    FolderTask(
-                        folderId = ROOT_ID,
-                        ancestors = emptyList(),
-                        pathPrefix = "",
-                        name = title,
-                        wholeSelected = selectionSnapshot.allSelected,
-                    ),
-                )
-                visitedFolders.add(ROOT_ID)
-
-                while (queue.isNotEmpty()) {
-                    currentCoroutineContext().ensureActive()
-                    val concurrency = currentConcurrency()
-                    val wave = ArrayList<FolderTask>(concurrency)
-                    while (wave.size < concurrency && queue.isNotEmpty()) {
-                        wave += queue.removeFirst()
+                coroutineScope {
+                    // Bounded producer-consumer pipeline: network wave scanning overlaps with SQLite
+                    // batch writes while keeping at most ~2 in-flight batches in RAM.
+                    val batchChannel = Channel<List<InstantFileItem>>(capacity = VAULT_PIPELINE_CAPACITY)
+                    val writer = async {
+                        var totalWritten = 0
+                        for (batch in batchChannel) {
+                            currentCoroutineContext().ensureActive()
+                            val savedNow = onBatch(batch).getOrThrow()
+                            totalWritten += savedNow
+                            withPikoLock(progressLock) { filesSaved += savedNow }
+                            publishProgress()
+                        }
+                        totalWritten
                     }
 
-                    // Stream each folder in this wave page by page, keeping a single folder's files together
-                    // so newly created subfolders write one complete v1 manifest via the fast path instead of
-                    // rewriting v1..vN every 200 items.
-                    for (task in wave) {
+                    suspend fun flushBuffer() {
+                        if (buffer.isEmpty()) return
                         currentCoroutineContext().ensureActive()
-                        foldersScanned++
+                        val batch = buffer.toList()
+                        buffer.clear()
+                        batchChannel.send(batch)
+                    }
+
+                    suspend fun fetchFolderTask(task: FolderTask, folderSafetyCap: Int): FolderFetchResult {
+                        currentCoroutineContext().ensureActive()
+                        withPikoLock(progressLock) { foldersScanned++ }
                         publishProgress(task.name)
 
                         val cachedSnapshot = withPikoLock(stateLock) {
@@ -921,8 +927,8 @@ class ShareTreeBrowser(
                         }
                         var nextToken = ""
                         var firstLoop = true
+                        val subTasks = ArrayList<FolderTask>()
                         val folderItems = ArrayList<InstantFileItem>()
-                        val folderSafetyCap = singleFolderSafetyLimit()
 
                         while (firstLoop || nextToken.isNotEmpty()) {
                             currentCoroutineContext().ensureActive()
@@ -937,25 +943,23 @@ class ShareTreeBrowser(
                             }
                             firstLoop = false
 
+                            var collectedInPage = 0
                             for (stat in entries) {
                                 val relPath = if (task.pathPrefix.isEmpty()) stat.name else "${task.pathPrefix}/${stat.name}"
                                 val nodeAncestors = if (task.folderId == ROOT_ID) emptyList() else task.ancestors
                                 if (stat.isFolder) {
-                                    if (!visitedFolders.add(stat.id)) continue
                                     val folderCheck = if (task.wholeSelected) {
                                         ShareNodeCheckState.ON
                                     } else {
                                         selectionSnapshot.checkFolderState(stat.id, nodeAncestors)
                                     }
                                     if (folderCheck != ShareNodeCheckState.OFF) {
-                                        queue.addLast(
-                                            FolderTask(
-                                                folderId = stat.id,
-                                                ancestors = nodeAncestors + stat.id,
-                                                pathPrefix = relPath,
-                                                name = stat.name,
-                                                wholeSelected = folderCheck == ShareNodeCheckState.ON,
-                                            ),
+                                        subTasks += FolderTask(
+                                            folderId = stat.id,
+                                            ancestors = nodeAncestors + stat.id,
+                                            pathPrefix = relPath,
+                                            name = stat.name,
+                                            wholeSelected = folderCheck == ShareNodeCheckState.ON,
                                         )
                                     }
                                 } else {
@@ -965,32 +969,82 @@ class ShareTreeBrowser(
                                     val resolved = ResolvedFile(relPath, stat.sizeBytes, gcid)
                                     val meta = VaultMediaMeta.fromFileStat(stat).takeUnless { it.isEmpty }
                                     folderItems += InstantFileItem(resolved, isInstantReady = true, meta = meta)
-                                    filesCollected++
+                                    collectedInPage++
                                     if (folderItems.size >= folderSafetyCap) {
-                                        if (buffer.isNotEmpty()) flushBuffer()
-                                        buffer.addAll(folderItems)
+                                        val spill = folderItems.toList()
                                         folderItems.clear()
+                                        withPikoLock(progressLock) { filesCollected += collectedInPage }
+                                        collectedInPage = 0
+                                        publishProgress(task.name)
+                                        batchChannel.send(spill)
+                                    }
+                                }
+                            }
+                            if (collectedInPage > 0) {
+                                withPikoLock(progressLock) { filesCollected += collectedInPage }
+                            }
+                            publishProgress(task.name)
+                        }
+                        return FolderFetchResult(task, subTasks, folderItems)
+                    }
+
+                    try {
+                        val queue = ArrayDeque<FolderTask>()
+                        queue.addLast(
+                            FolderTask(
+                                folderId = ROOT_ID,
+                                ancestors = emptyList(),
+                                pathPrefix = "",
+                                name = title,
+                                wholeSelected = selectionSnapshot.allSelected,
+                            ),
+                        )
+                        visitedFolders.add(ROOT_ID)
+
+                        while (queue.isNotEmpty()) {
+                            currentCoroutineContext().ensureActive()
+                            val concurrency = currentConcurrency()
+                            val folderSafetyCap = singleFolderSafetyLimit()
+                            val wave = ArrayList<FolderTask>(concurrency)
+                            while (wave.size < concurrency && queue.isNotEmpty()) {
+                                wave += queue.removeFirst()
+                            }
+
+                            // Fetch all folders in this wave concurrently while preserving deterministic
+                            // wave ordering when queueing discovered children and flushing batches.
+                            val waveResults = if (wave.size <= 1) {
+                                listOf(fetchFolderTask(wave[0], folderSafetyCap))
+                            } else {
+                                wave.map { task ->
+                                    async { fetchFolderTask(task, folderSafetyCap) }
+                                }.awaitAll()
+                            }
+
+                            for (result in waveResults) {
+                                for (sub in result.discoveredSubfolders) {
+                                    if (visitedFolders.add(sub.folderId)) {
+                                        queue.addLast(sub)
+                                    }
+                                }
+                                if (result.items.isNotEmpty()) {
+                                    val batchLimit = currentBatchLimit()
+                                    if (buffer.isNotEmpty() && buffer.size + result.items.size > batchLimit) {
+                                        flushBuffer()
+                                    }
+                                    buffer.addAll(result.items)
+                                    if (buffer.size >= batchLimit) {
                                         flushBuffer()
                                     }
                                 }
                             }
-                            publishProgress(task.name)
                         }
-
-                        if (folderItems.isNotEmpty()) {
-                            val batchLimit = currentBatchLimit()
-                            if (buffer.isNotEmpty() && buffer.size + folderItems.size > batchLimit) {
-                                flushBuffer()
-                            }
-                            buffer.addAll(folderItems)
-                            if (buffer.size >= batchLimit) {
-                                flushBuffer()
-                            }
-                        }
+                        flushBuffer()
+                    } finally {
+                        batchChannel.close()
                     }
+
+                    writer.await()
                 }
-                flushBuffer()
-                filesSaved
             }
         } finally {
             vaultProgress = null
@@ -1270,14 +1324,15 @@ class ShareTreeBrowser(
         private const val TAG = "ShareTree"
         const val ROOT_ID = ""
         const val RESTORE_BATCH_LIMIT = 100
-        private const val VAULT_BATCH_NORMAL = 200
-        private const val VAULT_BATCH_CONSTRAINED = 100
-        private const val VAULT_BATCH_CRITICAL = 50
+        private const val VAULT_BATCH_NORMAL = 2_000
+        private const val VAULT_BATCH_CONSTRAINED = 1_000
+        private const val VAULT_BATCH_CRITICAL = 400
         private const val VAULT_SINGLE_FOLDER_MAX_NORMAL = 25_000
         private const val VAULT_SINGLE_FOLDER_MAX_CONSTRAINED = 5_000
         private const val VAULT_SINGLE_FOLDER_MAX_CRITICAL = 1_000
-        private const val VAULT_CONCURRENCY_NORMAL = 4
-        private const val VAULT_CONCURRENCY_CONSTRAINED = 2
+        private const val VAULT_CONCURRENCY_NORMAL = 6
+        private const val VAULT_CONCURRENCY_CONSTRAINED = 3
+        private const val VAULT_PIPELINE_CAPACITY = 2
 
         internal fun maskShareId(id: String): String = if (id.length <= 6) "***" else "${id.take(4)}…"
     }

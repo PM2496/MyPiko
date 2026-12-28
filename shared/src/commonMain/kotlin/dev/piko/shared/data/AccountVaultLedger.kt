@@ -1238,43 +1238,45 @@ class AccountVaultLedger(
                 val touchedFolders = LinkedHashSet<String>().apply { add(anchorFolderId) }
 
                 val folderIdByRelPath = HashMap<String, String>()
-                val existingChildrenCache = HashMap<String, MutableList<NodeRecord>>()
-                fun childrenOfMutable(folderId: String): MutableList<NodeRecord> =
-                    existingChildrenCache.getOrPut(folderId) {
-                        loadActiveChildrenInDb(db, folderId).toMutableList()
+                class FolderChildIndex(
+                    val foldersByName: HashMap<String, String>,
+                    val filesByKey: HashMap<Triple<String, String, Long>, String>,
+                )
+                val existingIndexCache = HashMap<String, FolderChildIndex>()
+                fun childIndexOf(folderId: String): FolderChildIndex =
+                    existingIndexCache.getOrPut(folderId) {
+                        val foldersMap = HashMap<String, String>()
+                        val filesMap = HashMap<Triple<String, String, Long>, String>()
+                        for (child in loadActiveChildrenInDb(db, folderId)) {
+                            if (!child.isActive) continue
+                            if (child.isFolder) {
+                                if (child.name !in foldersMap) {
+                                    foldersMap[child.name] = child.virtualFolderId
+                                }
+                            } else if (child.restoredFileId == null) {
+                                val key = Triple(child.name, child.gcid.uppercase(), child.size)
+                                if (key !in filesMap) {
+                                    filesMap[key] = child.toVaultEntry().virtualId
+                                }
+                            }
+                        }
+                        FolderChildIndex(foldersMap, filesMap)
                     }
 
                 fun ensureVirtualSubfolder(parentFolderId: String, name: String): String {
-                    val siblings = childrenOfMutable(parentFolderId)
-                    val existing = siblings.firstOrNull { it.isFolder && it.isActive && it.name == name }
-                    if (existing != null) return existing.virtualFolderId
+                    val idx = childIndexOf(parentFolderId)
+                    idx.foldersByName[name]?.let { return it }
                     val newId = PikoDurableStore.randomHexId(8)
+                    val vFolderId = VirtualVaultLocation.of(newId)
                     ops += VaultOp.UpsertFolder(
                         nodeId = newId,
                         parentFolderId = parentFolderId,
                         name = name,
                         createdAt = nowMs,
                     )
-                    val placeholder = NodeRecord(
-                        nodeId = newId,
-                        isFolder = true,
-                        parentFolderId = parentFolderId,
-                        name = name,
-                        size = 0L,
-                        gcid = "",
-                        source = null,
-                        meta = null,
-                        restoredFileId = null,
-                        createdAt = nowMs,
-                        updatedAt = nowMs,
-                        updatedClock = nowMs,
-                        updatedActor = "",
-                        deletedAt = null,
-                        deletedClock = null,
-                        deletedActor = null,
-                    )
-                    siblings += placeholder
-                    val vFolderId = placeholder.virtualFolderId
+                    idx.foldersByName[name] = vFolderId
+                    // Pre-populate empty child index for brand-new virtual folder to avoid an extra SQLite round-trip.
+                    existingIndexCache[vFolderId] = FolderChildIndex(HashMap(), HashMap())
                     touchedFolders += parentFolderId
                     touchedFolders += vFolderId
                     return vFolderId
@@ -1311,13 +1313,11 @@ class AccountVaultLedger(
                     val relDir = if (keepStructure) item.file.path.substringBeforeLast('/', "") else ""
                     val parentFolderId = folderIdByRelPath[relDir] ?: baseFolderId
                     val finalName = names[item.file.path] ?: item.file.name
-                    val siblings = childrenOfMutable(parentFolderId)
-                    val existingFile = siblings.firstOrNull {
-                        !it.isFolder && it.isActive && it.restoredFileId == null &&
-                            it.name == finalName && it.gcid.equals(gcid, ignoreCase = true) && it.size == item.file.size
-                    }
-                    if (existingFile != null) {
-                        confirmedByPath[item.file.path] = existingFile.toVaultEntry().virtualId
+                    val idx = childIndexOf(parentFolderId)
+                    val fileKey = Triple(finalName, gcid.uppercase(), item.file.size)
+                    val existingVirtualId = idx.filesByKey[fileKey]
+                    if (existingVirtualId != null) {
+                        confirmedByPath[item.file.path] = existingVirtualId
                         continue
                     }
                     val entryId = PikoDurableStore.randomHexId(8)
@@ -1333,26 +1333,22 @@ class AccountVaultLedger(
                         meta = resolvedMeta,
                         createdAt = createdAt,
                     )
-                    val createdRecord = NodeRecord(
-                        nodeId = entryId,
-                        isFolder = false,
-                        parentFolderId = parentFolderId,
+                    val virtualId = VaultEntry(
+                        id = entryId,
                         name = finalName,
                         size = item.file.size,
                         gcid = gcid,
+                        cid = resolvedMeta?.cid,
                         source = source,
-                        meta = resolvedMeta,
-                        restoredFileId = null,
+                        addedAt = createdAt,
+                        duration = resolvedMeta?.duration,
+                        width = resolvedMeta?.width,
+                        height = resolvedMeta?.height,
+                        mimeType = resolvedMeta?.mimeType,
                         createdAt = createdAt,
-                        updatedAt = createdAt,
-                        updatedClock = createdAt,
-                        updatedActor = "",
-                        deletedAt = null,
-                        deletedClock = null,
-                        deletedActor = null,
-                    )
-                    siblings += createdRecord
-                    confirmedByPath[item.file.path] = createdRecord.toVaultEntry().virtualId
+                    ).virtualId
+                    idx.filesByKey[fileKey] = virtualId
+                    confirmedByPath[item.file.path] = virtualId
                     touchedFolders += parentFolderId
                 }
 

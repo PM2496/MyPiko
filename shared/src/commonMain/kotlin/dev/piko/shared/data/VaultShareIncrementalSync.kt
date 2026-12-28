@@ -7,6 +7,10 @@ import io.github.nihildigit.pikpak.FileStat
 import io.github.nihildigit.pikpak.shareIdFromUrl
 import kotlin.time.Clock
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -29,7 +33,10 @@ import kotlinx.coroutines.withContext
 object VaultShareIncrementalSync {
 
     private const val TAG = "VaultShareSync"
-    private const val MAX_OPS_PER_BATCH = 1_000
+    private const val MAX_OPS_PER_BATCH = 2_000
+    private const val DEFAULT_CONCURRENCY = 6
+    private const val MAX_CONCURRENCY = 8
+    private const val PIPELINE_CAPACITY = 2
 
     data class DetectedShareSource(
         val shareId: String,
@@ -111,6 +118,7 @@ object VaultShareIncrementalSync {
         shareId: String,
         passCode: String = "",
         sourceUrl: String = "https://mypikpak.com/s/$shareId",
+        concurrency: Int = DEFAULT_CONCURRENCY,
         nowMs: () -> Long = { Clock.System.now().toEpochMilliseconds() },
         onProgress: (SyncProgress) -> Unit = {},
     ): Result<SyncOutcome> = withContext(Dispatchers.Default) {
@@ -188,6 +196,7 @@ object VaultShareIncrementalSync {
             }
 
             val canonicalSource = sourceUrl.trim().ifBlank { "https://mypikpak.com/s/$cleanShareId" }
+            val effectiveConcurrency = concurrency.coerceIn(1, MAX_CONCURRENCY)
             val pendingOps = ArrayList<VaultOp>(MAX_OPS_PER_BATCH)
             val touchedFolders = LinkedHashSet<String>()
             var timestamp = nowMs()
@@ -197,15 +206,6 @@ object VaultShareIncrementalSync {
             var addedFiles = 0
             var skippedFiles = 0
             var batchesCommitted = 0
-
-            suspend fun flushPendingOps() {
-                if (pendingOps.isEmpty()) return
-                val chunk = pendingOps.toList()
-                pendingOps.clear()
-                val report = ledger.applyLocalOpsWithReport(account, chunk, nowMs = timestamp++).getOrThrow()
-                touchedFolders += report.touchedFolders
-                batchesCommitted++
-            }
 
             fun ensureLocalFolderPath(relativePath: List<String>): String {
                 var currentParent = targetFolderId
@@ -244,96 +244,141 @@ object VaultShareIncrementalSync {
                 )
             }
 
-            reportProgress(shareTitle)
-
-            while (queue.isNotEmpty()) {
+            suspend fun fetchAllPagesOfFolder(task: RemoteFolderTask): Pair<RemoteFolderTask, List<FileStat>> {
                 currentCoroutineContext().ensureActive()
-                val task = queue.removeFirst()
-                foldersScanned++
-                reportProgress(task.displayName)
-
-                // Resolve existing local folder ID without creating it yet (lazy creation).
-                var existingLocalDest: String? = targetFolderId
-                for (segment in task.relativePath) {
-                    existingLocalDest = existingLocalDest?.let { childFolderByParentAndName[it]?.get(segment) }
+                if (task.preloadedEntries != null) {
+                    return task to task.preloadedEntries
                 }
-
+                val collected = ArrayList<FileStat>()
                 var nextToken = ""
                 var firstPage = true
                 while (firstPage || nextToken.isNotEmpty()) {
                     currentCoroutineContext().ensureActive()
-                    val entries: List<FileStat>
-                    if (firstPage && task.preloadedEntries != null) {
-                        entries = task.preloadedEntries
-                        nextToken = ""
-                    } else {
-                        val page = dataSource.shareFolderPage(cleanShareId, passCodeToken, task.remoteFolderId, nextToken).getOrThrow()
-                        entries = page.files
-                        nextToken = page.nextPageToken
-                    }
+                    val page = dataSource.shareFolderPage(cleanShareId, passCodeToken, task.remoteFolderId, nextToken).getOrThrow()
+                    collected.addAll(page.files)
+                    nextToken = page.nextPageToken
                     firstPage = false
-
-                    for (stat in entries) {
-                        if (stat.isFolder) {
-                            if (visitedRemoteFolders.add(stat.id)) {
-                                queue.addLast(
-                                    RemoteFolderTask(
-                                        remoteFolderId = stat.id,
-                                        relativePath = task.relativePath + stat.name,
-                                        displayName = stat.name,
-                                    ),
-                                )
-                            }
-                        } else {
-                            filesScanned++
-                            val gcid = stat.hash.trim()
-                            if (gcid.isEmpty()) {
-                                skippedFiles++
-                                continue
-                            }
-                            val gcidFp = fingerprint128("${gcid.uppercase()}:${stat.sizeBytes}")
-                            if (gcidSizeSet.contains(gcidFp)) {
-                                skippedFiles++
-                                continue
-                            }
-                            if (existingLocalDest != null) {
-                                val pathFp = fingerprint128("$existingLocalDest\u0000${stat.name}\u0000${stat.sizeBytes}")
-                                if (folderNameSizeSet.contains(pathFp)) {
-                                    skippedFiles++
-                                    continue
-                                }
-                            }
-
-                            val destFolderId = existingLocalDest ?: ensureLocalFolderPath(task.relativePath).also {
-                                existingLocalDest = it
-                            }
-                            val meta = VaultMediaMeta.fromFileStat(stat).takeUnless { it.isEmpty }
-                            val createdAt = timestamp++
-                            pendingOps += VaultOp.UpsertFile(
-                                nodeId = PikoDurableStore.randomHexId(8),
-                                parentFolderId = destFolderId,
-                                name = stat.name,
-                                size = stat.sizeBytes,
-                                gcid = gcid,
-                                source = canonicalSource,
-                                meta = meta,
-                                createdAt = createdAt,
-                            )
-                            gcidSizeSet.add(gcidFp)
-                            folderNameSizeSet.add(fingerprint128("$destFolderId\u0000${stat.name}\u0000${stat.sizeBytes}"))
-                            addedFiles++
-
-                            if (pendingOps.size >= MAX_OPS_PER_BATCH) {
-                                flushPendingOps()
-                                reportProgress(task.displayName)
-                            }
-                        }
-                    }
-                    reportProgress(task.displayName)
                 }
+                return task to collected
             }
 
-            flushPendingOps()
+            reportProgress(shareTitle)
+
+            // Bounded producer-consumer pipeline: concurrent folder wave fetches overlap with SQLite
+            // batch commits while keeping single-threaded deterministic mutation of dedup/folder maps.
+            coroutineScope {
+                val commitChannel = Channel<Pair<List<VaultOp>, Long>>(capacity = PIPELINE_CAPACITY)
+                val writer = async {
+                    val writtenTouched = LinkedHashSet<String>()
+                    var count = 0
+                    for ((chunk, batchTs) in commitChannel) {
+                        currentCoroutineContext().ensureActive()
+                        val report = ledger.applyLocalOpsWithReport(account, chunk, nowMs = batchTs).getOrThrow()
+                        writtenTouched += report.touchedFolders
+                        count++
+                    }
+                    count to writtenTouched
+                }
+
+                suspend fun flushPendingOps() {
+                    if (pendingOps.isEmpty()) return
+                    val chunk = pendingOps.toList()
+                    pendingOps.clear()
+                    commitChannel.send(chunk to timestamp++)
+                }
+
+                try {
+                    while (queue.isNotEmpty()) {
+                        currentCoroutineContext().ensureActive()
+                        val wave = ArrayList<RemoteFolderTask>(effectiveConcurrency)
+                        while (wave.size < effectiveConcurrency && queue.isNotEmpty()) {
+                            wave += queue.removeFirst()
+                        }
+
+                        val fetchedWave = if (wave.size <= 1) {
+                            listOf(fetchAllPagesOfFolder(wave[0]))
+                        } else {
+                            wave.map { task ->
+                                async { fetchAllPagesOfFolder(task) }
+                            }.awaitAll()
+                        }
+
+                        for ((task, entries) in fetchedWave) {
+                            foldersScanned++
+                            var existingLocalDest: String? = targetFolderId
+                            for (segment in task.relativePath) {
+                                existingLocalDest = existingLocalDest?.let { childFolderByParentAndName[it]?.get(segment) }
+                            }
+
+                            for (stat in entries) {
+                                if (stat.isFolder) {
+                                    if (visitedRemoteFolders.add(stat.id)) {
+                                        queue.addLast(
+                                            RemoteFolderTask(
+                                                remoteFolderId = stat.id,
+                                                relativePath = task.relativePath + stat.name,
+                                                displayName = stat.name,
+                                            ),
+                                        )
+                                    }
+                                } else {
+                                    filesScanned++
+                                    val gcid = stat.hash.trim()
+                                    if (gcid.isEmpty()) {
+                                        skippedFiles++
+                                        continue
+                                    }
+                                    val gcidFp = fingerprint128("${gcid.uppercase()}:${stat.sizeBytes}")
+                                    if (gcidSizeSet.contains(gcidFp)) {
+                                        skippedFiles++
+                                        continue
+                                    }
+                                    if (existingLocalDest != null) {
+                                        val pathFp = fingerprint128("$existingLocalDest\u0000${stat.name}\u0000${stat.sizeBytes}")
+                                        if (folderNameSizeSet.contains(pathFp)) {
+                                            skippedFiles++
+                                            continue
+                                        }
+                                    }
+
+                                    val destFolderId = existingLocalDest ?: ensureLocalFolderPath(task.relativePath).also {
+                                        existingLocalDest = it
+                                    }
+                                    val meta = VaultMediaMeta.fromFileStat(stat).takeUnless { it.isEmpty }
+                                    val createdAt = timestamp++
+                                    pendingOps += VaultOp.UpsertFile(
+                                        nodeId = PikoDurableStore.randomHexId(8),
+                                        parentFolderId = destFolderId,
+                                        name = stat.name,
+                                        size = stat.sizeBytes,
+                                        gcid = gcid,
+                                        source = canonicalSource,
+                                        meta = meta,
+                                        createdAt = createdAt,
+                                    )
+                                    gcidSizeSet.add(gcidFp)
+                                    folderNameSizeSet.add(fingerprint128("$destFolderId\u0000${stat.name}\u0000${stat.sizeBytes}"))
+                                    addedFiles++
+
+                                    if (pendingOps.size >= MAX_OPS_PER_BATCH) {
+                                        flushPendingOps()
+                                        reportProgress(task.displayName)
+                                    }
+                                }
+                            }
+                            reportProgress(task.displayName)
+                        }
+                    }
+                    flushPendingOps()
+                } finally {
+                    commitChannel.close()
+                }
+
+                val (writtenBatches, writtenTouched) = writer.await()
+                batchesCommitted = writtenBatches
+                touchedFolders += writtenTouched
+            }
+
             reportProgress(shareTitle)
 
             PikoLog.i(

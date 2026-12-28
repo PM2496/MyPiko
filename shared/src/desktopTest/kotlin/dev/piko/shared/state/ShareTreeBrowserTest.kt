@@ -296,8 +296,9 @@ class ShareTreeBrowserTest {
 
         for (i in 1..125) {
             val dir = source.addFolder("dir-$i", "Dir $i")
-            source.addFile("f-$i-1", "a.mkv", parentId = dir.id, size = 100L)
-            source.addFile("f-$i-2", "b.mkv", parentId = dir.id, size = 200L)
+            for (j in 1..20) {
+                source.addFile("f-$i-$j", "file-$j.mkv", parentId = dir.id, size = 100L * j)
+            }
         }
 
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
@@ -313,12 +314,12 @@ class ShareTreeBrowserTest {
                 Result.success(batch.size)
             }.getOrThrow()
 
-            assertEquals(250, totalSaved, "All 250 files across 125 folders must be collected without 64-folder truncation")
-            assertEquals(250, collectedPaths.size)
+            assertEquals(2_500, totalSaved, "All 2,500 files across 125 folders must be collected without 64-folder truncation")
+            assertEquals(2_500, collectedPaths.size)
             assertTrue(collectedPaths.none { it.startsWith("Skipped/") }, "Unselected subtree must be skipped")
             assertTrue(source.folderPageCalls.none { it.first == "skip-root" }, "Unselected folder must never be fetched")
-            assertTrue(batchSizes.all { it <= 200 }, "Batches must remain bounded; got $batchSizes")
-            assertTrue(batchSizes.size >= 2, "250 files should flush across at least 2 bounded batches")
+            assertTrue(batchSizes.all { it <= 2_000 }, "Batches must remain bounded; got $batchSizes")
+            assertTrue(batchSizes.size >= 2, "2,500 files should flush across at least 2 bounded batches")
         } finally {
             scope.cancel()
         }
