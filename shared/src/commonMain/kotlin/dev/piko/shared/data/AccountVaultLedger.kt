@@ -1077,6 +1077,103 @@ class AccountVaultLedger(
         }.getOrDefault(emptyList())
     }
 
+    /**
+     * Streams the virtual folder skeleton and every active file `(parentFolderId, name, size, gcid)`
+     * inside [parentFolderId]'s subtree directly from SQLite so incremental share sync can deduplicate
+     * without materializing full [NodeRecord] objects in RAM.
+     */
+    internal fun readSubtreeFoldersAndStreamActiveFiles(
+        parentFolderId: String,
+        onFile: (parentFolderId: String, name: String, size: Long, gcid: String) -> Unit,
+    ): List<FolderLightRow> {
+        val db = activeDbOrNull() ?: return emptyList()
+        return runCatching {
+            db.readTransaction {
+                if (!isFolderReachableInDb(db, parentFolderId)) return@readTransaction emptyList()
+                val folders = ArrayList<FolderLightRow>()
+                val scopeFolderIds = HashSet<String>().apply { add(parentFolderId) }
+                val queue = ArrayDeque<String>().apply { addLast(parentFolderId) }
+                while (queue.isNotEmpty()) {
+                    val cur = queue.removeFirst()
+                    db.query(
+                        """
+                        SELECT node_id, name, created_at
+                        FROM vault_nodes
+                        WHERE parent_ref = ? AND deleted_at IS NULL AND kind = 'FOLDER'
+                        ORDER BY created_at ASC, node_id ASC
+                        """.trimIndent(),
+                        listOf(toParentRef(cur)),
+                    ).use { cursor ->
+                        while (cursor.next()) {
+                            val id = cursor.string(0) ?: continue
+                            val name = cursor.string(1) ?: continue
+                            val createdAt = cursor.long(2) ?: 0L
+                            val vId = VirtualVaultLocation.of(id)
+                            if (scopeFolderIds.add(vId)) {
+                                folders += FolderLightRow(id, cur, name, createdAt)
+                                queue.addLast(vId)
+                            }
+                        }
+                    }
+                }
+                for (folderId in scopeFolderIds) {
+                    db.query(
+                        """
+                        SELECT name, size, gcid
+                        FROM vault_nodes
+                        WHERE parent_ref = ? AND deleted_at IS NULL AND kind = 'FILE' AND restored_file_id IS NULL
+                        """.trimIndent(),
+                        listOf(toParentRef(folderId)),
+                    ).use { cursor ->
+                        while (cursor.next()) {
+                            val name = cursor.string(0) ?: continue
+                            val size = cursor.long(1) ?: 0L
+                            val gcid = cursor.string(2).orEmpty()
+                            onFile(folderId, name, size, gcid)
+                        }
+                    }
+                }
+                folders
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    /** Reads a locally remembered share passcode for [shareId], or null if none saved. */
+    fun getSharePassCode(shareId: String): String? {
+        val cleanId = shareId.trim()
+        if (cleanId.isEmpty()) return null
+        val db = activeDbOrNull() ?: return null
+        return runCatching {
+            db.readTransaction {
+                db.scalarString(
+                    "SELECT value FROM vault_ledger_meta WHERE key = ?",
+                    listOf("share_passcode:$cleanId"),
+                )?.takeIf { it.isNotBlank() }
+            }
+        }.getOrNull()
+    }
+
+    /** Persists (or clears when blank) a locally remembered share passcode for [shareId]. */
+    fun saveSharePassCode(shareId: String, passCode: String) {
+        val cleanId = shareId.trim()
+        if (cleanId.isEmpty()) return
+        val db = activeDbOrNull() ?: return
+        val cleanCode = passCode.trim()
+        runCatching {
+            db.transaction {
+                val key = "share_passcode:$cleanId"
+                if (cleanCode.isEmpty()) {
+                    db.execute("DELETE FROM vault_ledger_meta WHERE key = ?", listOf(key))
+                } else {
+                    db.execute(
+                        "INSERT OR REPLACE INTO vault_ledger_meta(key, value) VALUES (?, ?)",
+                        listOf(key, cleanCode),
+                    )
+                }
+            }
+        }
+    }
+
     /** Test/diagnostic helper returning all active reachable nodes; avoid calling on huge production datasets. */
     internal fun activeNodesSnapshot(): Map<String, NodeRecord> {
         val db = activeDbOrNull() ?: return emptyMap()

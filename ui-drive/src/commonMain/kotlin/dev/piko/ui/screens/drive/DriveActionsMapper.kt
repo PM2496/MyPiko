@@ -151,6 +151,7 @@ internal class DriveItemActionIntents(
     val onUnmountLocal: (String) -> Unit,
     val onFolderStructure: (folders: List<FileStat>, initialMode: FolderStructureMode) -> Unit,
     val onGroupVaultBySource: ((folderId: String, folderName: String) -> Unit)? = null,
+    val onSyncVaultFromSource: ((folderId: String, folderName: String) -> Unit)? = null,
 )
 
 internal fun buildArchiveEntryActions(
@@ -263,6 +264,9 @@ internal fun buildVirtualFolderActions(
     if (state.libraryView != DriveLibrary.TRASH && state.archiveView == null) {
         intents.onGroupVaultBySource?.let { group ->
             add(DriveActions.groupVaultBySource { group(file.id, file.name) })
+        }
+        intents.onSyncVaultFromSource?.let { sync ->
+            add(DriveActions.syncVaultFromSource { sync(file.id, file.name) })
         }
         add(DriveActions.moveTo { intents.onMove(setOf(file.id)) })
     }
@@ -572,6 +576,11 @@ internal fun buildDriveOperations(
         } else {
             null
         },
+        syncVaultFromSource = if (file.isFolder && file.id in intents.vaultedFolders && intents.onSyncVaultFromSource != null) {
+            { intents.onSyncVaultFromSource.invoke(file.id, file.name) }
+        } else {
+            null
+        },
     )
     return reveal + removeRecord + fileActions(file, commands, handlers)
 }
@@ -617,6 +626,7 @@ internal fun buildDriveBackgroundActions(
     onLibraryConfirm: (LibraryConfirm) -> Unit,
     onShowFolderProperties: () -> Unit,
     onGroupCurrentFolderBySource: (() -> Unit)? = null,
+    onSyncCurrentFolderFromSource: (() -> Unit)? = null,
 ): List<SheetAction> = buildList {
     DriveViewMode.entries.forEach { mode ->
         add(
@@ -674,6 +684,7 @@ internal fun buildDriveBackgroundActions(
     }
     add(SheetAction(Icons.Outlined.SelectAll, tr("全选", "Select all", "すべて選択", "모두 선택", "全選"), onSelectAll, group = ActionGroup.Select))
     onGroupCurrentFolderBySource?.let { add(DriveActions.groupVaultBySource(it)) }
+    onSyncCurrentFolderFromSource?.let { add(DriveActions.syncVaultFromSource(it)) }
     addAll(libraryPageActions(state.libraryView, state.files.isEmpty(), onLibraryConfirm) { state.files.map { it.id } })
     add(DriveActions.properties(onShowFolderProperties))
 }

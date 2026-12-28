@@ -101,6 +101,7 @@ internal fun DriveDialogHost(
     onFolderStructureAvailability: (List<FileStat>) -> String?,
     onFolderStructureFinished: (String) -> Unit,
     onGroupVaultBySourceFinished: (String) -> Unit,
+    onSyncVaultFromSourceFinished: (String) -> Unit,
     onShareCopied: () -> Unit,
     onConfirmMove: (ids: List<String>, targetId: String, targetName: String) -> Boolean,
     onConfirmCopy: (ids: List<String>, targetId: String, targetName: String) -> Boolean,
@@ -256,6 +257,14 @@ internal fun DriveDialogHost(
                 folderName = dialog.folderName,
                 onDismiss = onDismiss,
                 onFinished = onGroupVaultBySourceFinished,
+            )
+        }
+        is DriveDialog.SyncVaultFromSource -> {
+            SyncVaultFromSourceDialog(
+                folderId = dialog.folderId,
+                folderName = dialog.folderName,
+                onDismiss = onDismiss,
+                onFinished = onSyncVaultFromSourceFinished,
             )
         }
     }

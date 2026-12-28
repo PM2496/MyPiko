@@ -3,14 +3,21 @@ package dev.piko.shared.data
 import dev.piko.shared.smoke.FakePikPakServer
 import dev.piko.shared.smoke.MemoryPreferences
 import dev.piko.shared.smoke.smoke
+import dev.piko.shared.state.ShareTreeDataSource
 import dev.piko.shared.sync.VaultOpsSync
 import dev.piko.shared.sync.VaultOpsSyncOutcome
 import dev.piko.shared.work.PikoDurableStore
+import io.github.nihildigit.pikpak.FileKind
+import io.github.nihildigit.pikpak.FileStat
 import io.github.nihildigit.pikpak.InMemorySessionStore
 import io.github.nihildigit.pikpak.PikPakClient
 import io.github.nihildigit.pikpak.PikPakHash
 import io.github.nihildigit.pikpak.RateLimiter
 import io.github.nihildigit.pikpak.RetryPolicy
+import io.github.nihildigit.pikpak.ShareFolderPage
+import io.github.nihildigit.pikpak.ShareInfo
+import io.github.nihildigit.pikpak.ShareStatus
+import io.github.nihildigit.pikpak.ShareUnavailableException
 import io.ktor.client.HttpClient
 import java.nio.file.Files
 import java.util.Collections
@@ -882,6 +889,167 @@ class VaultOpsSyncResilienceAndScaleTest {
             assertEquals(3, planAgain.alreadyOrganizedFolderCount)
 
             // Sync to Device B and confirm identical grouped hierarchy!
+            val syncA = VaultOpsSync(providerA, repoA, scope, MutableStateFlow(true), pushDelayMs = 50_000L, compactionThreshold = 100)
+            assertTrue(syncA.syncNow())
+            val providerB = server.provider(makeClient(http, acct))
+            val repoB = PikoDriveRepository(providerB, MemoryPreferences(), durableDatabaseFactory = DesktopPikoTreeDatabaseFactory(workDirB))
+            val syncB = VaultOpsSync(providerB, repoB, scope, MutableStateFlow(true), pushDelayMs = 50_000L, compactionThreshold = 100)
+            assertTrue(syncB.syncNow())
+            assertEquals(
+                ledgerA.activeNodesSnapshot().mapValues { (_, n) -> Triple(n.name, n.parentFolderId, n.isFolder) },
+                repoB.vaultLedger!!.activeNodesSnapshot().mapValues { (_, n) -> Triple(n.name, n.parentFolderId, n.isFolder) },
+            )
+
+            repoA.durableStore?.close()
+            repoB.durableStore?.close()
+        } finally {
+            workDirA.deleteRecursively()
+            workDirB.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `VaultShareIncrementalSync appends new share files, remembers passcode, preserves deleted old files, and replicates`() = smoke { scope ->
+        val workDirA = Files.createTempDirectory("piko-share-inc-a").toFile()
+        val workDirB = Files.createTempDirectory("piko-share-inc-b").toFile()
+        try {
+            val acct = "incsync@piko.dev"
+            val server = FakePikPakServer()
+            val anchor = server.addFolder("Updates")
+            val http = server.httpClient()
+
+            val providerA = server.provider(makeClient(http, acct))
+            val repoA = object : PikoDriveRepository(providerA, MemoryPreferences(), durableDatabaseFactory = DesktopPikoTreeDatabaseFactory(workDirA)) {
+                override suspend fun uploadBytes(parentId: String, name: String, bytes: ByteArray): Result<String> = runCatching {
+                    server.addFile(name, parentId, content = bytes).id
+                }
+            }
+            val ledgerA = repoA.vaultLedger!!
+            val shareId = "VOUpdate999"
+            val shareUrl = "https://mypikpak.com/s/$shareId"
+
+            // Local already has SeriesRoot with Episode1 (later deleted remotely!) and Episode2 (renamed locally!).
+            ledgerA.applyLocalOps(
+                acct,
+                listOf(
+                    VaultOp.UpsertFolder("fRoot", anchor.id, "SeriesRoot", 100L),
+                    VaultOp.UpsertFolder("fS1", "vdir:fRoot", "Season1", 101L),
+                    VaultOp.UpsertFile("eOld1", "vdir:fS1", "ep01_deleted_remotely.mp4", 1_000L, "GCID_OLD1", source = shareUrl, createdAt = 102L),
+                    VaultOp.UpsertFile("eRenamed2", "vdir:fS1", "ep02_my_custom_name.mp4", 2_000L, "GCID_EP2", source = shareUrl, createdAt = 103L),
+                    // A magnet file in the same folder must be ignored by share discovery.
+                    VaultOp.UpsertFile("eMag", "vdir:fRoot", "extra.mkv", 500L, "GCID_MAG", source = "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", createdAt = 104L),
+                ),
+                nowMs = 100L,
+            ).getOrThrow()
+
+            // Discover PikPak share link cleanly.
+            val discovered = VaultShareIncrementalSync.discoverShareSources(ledgerA, "vdir:fRoot")
+            assertEquals(1, discovered.size)
+            assertEquals(shareId, discovered[0].shareId)
+            assertEquals(2, discovered[0].existingFileCount)
+            assertEquals("", discovered[0].savedPassCode)
+
+            // Fake live share requiring passcode "8888", with single root folder "SeriesRoot":
+            // - Season1 now has ep02 (same GCID_EP2 -> skip!) + ep03 (new!) (ep01 was removed remotely -> must NOT be deleted locally!)
+            // - Season2 is a brand-new subfolder with ep04 (new!)
+            // - EmptyNewDir has 0 files (must NOT be lazily created!)
+            val fakeShare = object : ShareTreeDataSource {
+                private val byParent = mapOf(
+                    "" to listOf(
+                        FileStat(kind = FileKind.FOLDER, id = "rRoot", parentId = "", name = "SeriesRoot"),
+                    ),
+                    "rRoot" to listOf(
+                        FileStat(kind = FileKind.FOLDER, id = "rS1", parentId = "rRoot", name = "Season1"),
+                        FileStat(kind = FileKind.FOLDER, id = "rS2", parentId = "rRoot", name = "Season2"),
+                        FileStat(kind = FileKind.FOLDER, id = "rEmpty", parentId = "rRoot", name = "EmptyNewDir"),
+                    ),
+                    "rS1" to listOf(
+                        FileStat(kind = FileKind.FILE, id = "rf2", parentId = "rS1", name = "ep02.mp4", size = "2000", hash = "GCID_EP2"),
+                        FileStat(kind = FileKind.FILE, id = "rf3", parentId = "rS1", name = "ep03_new.mp4", size = "3000", hash = "GCID_EP3"),
+                    ),
+                    "rS2" to listOf(
+                        FileStat(kind = FileKind.FILE, id = "rf4", parentId = "rS2", name = "ep04_new.mp4", size = "4000", hash = "GCID_EP4"),
+                    ),
+                    "rEmpty" to emptyList(),
+                )
+
+                override suspend fun shareInfo(shareId: String, passCode: String): Result<ShareInfo> = runCatching {
+                    if (passCode != "8888") {
+                        throw ShareUnavailableException(shareId, ShareStatus.PASS_CODE_ERROR, "passcode required")
+                    }
+                    ShareInfo(
+                        shareStatus = ShareStatus.OK,
+                        passCodeToken = "TOK8888",
+                        title = "SeriesRoot",
+                        fileNum = "1",
+                        files = byParent[""].orEmpty(),
+                        nextPageToken = "",
+                    )
+                }
+
+                override suspend fun shareFolderPage(
+                    shareId: String,
+                    passCodeToken: String,
+                    parentId: String,
+                    pageToken: String,
+                ): Result<ShareFolderPage> = Result.success(ShareFolderPage(files = byParent[parentId].orEmpty(), nextPageToken = ""))
+
+                override suspend fun restoreFromShare(shareId: String, passCodeToken: String, fileIds: List<String>, toParentId: String, ancestorIds: List<String>) =
+                    Result.failure<Unit>(UnsupportedOperationException())
+
+                override suspend fun createFolder(parentId: String, name: String) =
+                    Result.failure<String>(UnsupportedOperationException())
+            }
+
+            // 1. Without passcode -> fails with ShareUnavailableException(needsPassCode = true).
+            val missingCodeRes = VaultShareIncrementalSync.syncShareIntoFolder(
+                ledger = ledgerA,
+                account = acct,
+                dataSource = fakeShare,
+                targetFolderId = "vdir:fRoot",
+                targetFolderName = "SeriesRoot",
+                shareId = shareId,
+                passCode = "",
+            )
+            assertTrue(missingCodeRes.isFailure)
+            assertTrue((missingCodeRes.exceptionOrNull() as? ShareUnavailableException)?.needsPassCode == true)
+
+            // 2. With passcode "8888" -> succeeds, remembers passcode, aligns single root without double nesting!
+            val outcome1 = VaultShareIncrementalSync.syncShareIntoFolder(
+                ledger = ledgerA,
+                account = acct,
+                dataSource = fakeShare,
+                targetFolderId = "vdir:fRoot",
+                targetFolderName = "SeriesRoot",
+                shareId = shareId,
+                passCode = "8888",
+            ).getOrThrow()
+            assertEquals(2, outcome1.addedFiles, "Only ep03 and ep04 are new")
+            assertEquals(1, outcome1.addedFolders, "Only Season2 should be created (Season1 existed; EmptyNewDir skipped)")
+            assertEquals(1, outcome1.skippedFiles, "ep02 matched by GCID+size despite local rename")
+            assertEquals("8888", ledgerA.getSharePassCode(shareId), "Passcode must be persisted in SQLite")
+
+            // Verify no double nesting, append-only preservation, and empty folder not created!
+            val topSubfolders = ledgerA.virtualFoldersIn("vdir:fRoot") { "" }.map { it.name }.toSet()
+            assertEquals(setOf("Season1", "Season2"), topSubfolders)
+            assertEquals("vdir:fS1", ledgerA.folderOfEntry("eOld1"), "Old remotely-deleted file must stay preserved")
+            assertEquals(5 to 10_500L, ledgerA.subtreeUsageOf("vdir:fRoot"))
+
+            // 3. Second run with BLANK passCode automatically uses remembered "8888" and is a clean no-op!
+            val outcome2 = VaultShareIncrementalSync.syncShareIntoFolder(
+                ledger = ledgerA,
+                account = acct,
+                dataSource = fakeShare,
+                targetFolderId = "vdir:fRoot",
+                targetFolderName = "SeriesRoot",
+                shareId = shareId,
+                passCode = "",
+            ).getOrThrow()
+            assertEquals(0, outcome2.addedFiles)
+            assertEquals(0, outcome2.addedFolders)
+            assertEquals(3, outcome2.skippedFiles)
+
+            // 4. Replicate to Device B via VaultOpsSync and confirm identical hierarchy!
             val syncA = VaultOpsSync(providerA, repoA, scope, MutableStateFlow(true), pushDelayMs = 50_000L, compactionThreshold = 100)
             assertTrue(syncA.syncNow())
             val providerB = server.provider(makeClient(http, acct))

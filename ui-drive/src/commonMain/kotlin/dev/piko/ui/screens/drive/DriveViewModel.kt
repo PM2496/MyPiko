@@ -140,6 +140,11 @@ internal sealed interface DriveDialog {
         val folderId: String,
         val folderName: String,
     ) : DriveDialog
+
+    data class SyncVaultFromSource(
+        val folderId: String,
+        val folderName: String,
+    ) : DriveDialog
 }
 
 /** 网盘页底部/侧边操作面板状态（Screen UI State）。 */
@@ -452,6 +457,16 @@ internal class DriveViewModel(
     }
 
     fun onGroupVaultBySourceFinished(message: String) {
+        activeDialog = null
+        if (state.isSelectionMode) state.exitSelection()
+        if (message.isNotBlank()) _effects.tryEmit(DriveUiEffect.ShowSnackbar(message))
+    }
+
+    fun requestSyncVaultFromSource(folderId: String, folderName: String) {
+        activeDialog = DriveDialog.SyncVaultFromSource(folderId, folderName)
+    }
+
+    fun onSyncVaultFromSourceFinished(message: String) {
         activeDialog = null
         if (state.isSelectionMode) state.exitSelection()
         if (message.isNotBlank()) _effects.tryEmit(DriveUiEffect.ShowSnackbar(message))

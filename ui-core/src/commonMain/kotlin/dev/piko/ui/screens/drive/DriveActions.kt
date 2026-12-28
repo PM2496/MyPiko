@@ -31,6 +31,7 @@ import androidx.compose.material.icons.outlined.RemoveCircleOutline
 import androidx.compose.material.icons.outlined.RestoreFromTrash
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.StarOutline
+import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material.icons.outlined.AddToPhotos
 import androidx.compose.material.icons.outlined.Timelapse
 import androidx.compose.material.icons.outlined.Unarchive
@@ -152,6 +153,14 @@ object DriveActions {
         onClick,
         group = ActionGroup.Organize,
         shortLabel = tr("按链接分组", "By link", "リンク別", "링크별", "按連結分組"),
+    )
+
+    fun syncVaultFromSource(onClick: () -> Unit) = SheetAction(
+        Icons.Outlined.Sync,
+        tr("从来源链接同步新增文件…", "Sync new files from source…", "共有リンクから新規同期…", "출처 링크에서 새 파일 동기화…", "從來源連結同步新增檔案…"),
+        onClick,
+        group = ActionGroup.Organize,
+        shortLabel = tr("同步更新", "Sync link", "更新同期", "링크 동기화", "同步更新"),
     )
 
     // 开着的样子用实心图钉，与侧边栏里固定的文件夹一致
