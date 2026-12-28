@@ -197,7 +197,7 @@ internal fun GroupVaultBySourceDialog(
                             )
                         }
 
-                        if (currentPlan.mixedShellIdsToPrune.isNotEmpty()) {
+                        if (currentPlan.prunableEmptyShellCount > 0) {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -211,11 +211,11 @@ internal fun GroupVaultBySourceDialog(
                                 )
                                 Text(
                                     tr(
-                                        "同时清理已清空的空目录（共 ${currentPlan.mixedShellIdsToPrune.size} 个；请确保所有设备已同步完成再勾选）",
-                                        "Also delete ${currentPlan.mixedShellIdsToPrune.size} emptied folder shell(s) (enable only after all devices are synced)",
-                                        "空になったフォルダー ${currentPlan.mixedShellIdsToPrune.size} 件も削除する（全端末同期後のみ推奨）",
-                                        "비워진 빈 폴더 ${currentPlan.mixedShellIdsToPrune.size}개 함께 삭제 (모든 기기 동기화 완료 후 권장)",
-                                        "同時清理已清空的空目錄（共 ${currentPlan.mixedShellIdsToPrune.size} 個；請確保所有裝置已同步完成再勾選）",
+                                        "同时清理已清空的空目录（共 ${currentPlan.prunableEmptyShellCount} 个；请确保所有设备已同步完成再勾选）",
+                                        "Also delete ${currentPlan.prunableEmptyShellCount} emptied folder shell(s) (enable only after all devices are synced)",
+                                        "空になったフォルダー ${currentPlan.prunableEmptyShellCount} 件も削除する（全端末同期後のみ推奨）",
+                                        "비워진 빈 폴더 ${currentPlan.prunableEmptyShellCount}개 함께 삭제 (모든 기기 동기화 완료 후 권장)",
+                                        "同時清理已清空的空目錄（共 ${currentPlan.prunableEmptyShellCount} 個；請確保所有裝置已同步完成再勾選）",
                                     ),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -276,7 +276,7 @@ internal fun GroupVaultBySourceDialog(
                     tr("开始分组", "Group now", "整理を実行", "정리 실행", "開始分組")
                 },
                 enabled = !loading && !executing && currentPlan != null &&
-                    (currentPlan.moves.isNotEmpty() || (pruneEmptyShells && currentPlan.mixedShellIdsToPrune.isNotEmpty())) &&
+                    (currentPlan.hasMoves || (pruneEmptyShells && currentPlan.prunableEmptyShellCount > 0)) &&
                     ledger != null && account != null,
                 onClick = {
                     val targetPlan = currentPlan ?: return@PikoDialogConfirm

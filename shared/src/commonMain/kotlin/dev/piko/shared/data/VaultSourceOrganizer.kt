@@ -50,6 +50,8 @@ object VaultSourceOrganizer {
         internal val planLedgerRevision: Long = -1L,
     ) {
         val canExecute: Boolean get() = moves.isNotEmpty() || mixedShellIdsToPrune.isNotEmpty()
+        val hasMoves: Boolean get() = moves.isNotEmpty()
+        val prunableEmptyShellCount: Int get() = mixedShellIdsToPrune.size
     }
 
     data class SourceGroupOutcome(
