@@ -3,7 +3,11 @@ package dev.piko.shared.data
 import io.github.nihildigit.pikpak.PikPakHash
 import kotlinx.io.Buffer
 import kotlinx.io.RawSource
+import kotlinx.io.Sink
+import kotlinx.io.Source
 import kotlinx.io.buffered
+import kotlinx.io.readString
+import kotlinx.io.writeString
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.serializer
 
@@ -135,6 +139,167 @@ internal object VaultSnapshotStreaming {
             nodeCount = nodeCount,
         )
     }.getOrNull()
+
+    /**
+     * Streams a JSON-encoded [VaultCheckpointSnapshot] directly from a [Source] (e.g. a disk file)
+     * without loading the full payload into a [ByteArray] or [String], delivering one decoded
+     * [VaultCheckpointNode] at a time to [onNode].
+     */
+    fun parseSnapshotSource(
+        source: Source,
+        onNode: (VaultCheckpointNode) -> Unit,
+    ): ParsedCheckpointHeader? = runCatching {
+        val scanner = SourceUtf8JsonScanner(source)
+        scanner.skipWhitespace()
+        if (!scanner.consumeByte('{')) return null
+
+        var schema = 1
+        var logicalClock: Long? = null
+        var actorId: String? = null
+        var createdAt: Long? = null
+        var coveredBatchIds: List<String> = emptyList()
+        var leafBatchIds: List<String> = emptyList()
+        var digest: String? = null
+        var nodeCount = 0
+
+        scanner.skipWhitespace()
+        if (!scanner.peekByte('}')) {
+            while (true) {
+                scanner.skipWhitespace()
+                val key = scanner.readJsonString() ?: return null
+                scanner.skipWhitespace()
+                if (!scanner.consumeByte(':')) return null
+                scanner.skipWhitespace()
+                when (key) {
+                    "schema" -> {
+                        val raw = scanner.readScalarSlice() ?: return null
+                        schema = raw.toIntOrNull() ?: return null
+                    }
+                    "logicalClock" -> {
+                        val raw = scanner.readScalarSlice() ?: return null
+                        logicalClock = raw.toLongOrNull() ?: return null
+                    }
+                    "actorId" -> {
+                        actorId = scanner.readJsonString() ?: return null
+                    }
+                    "createdAt" -> {
+                        val raw = scanner.readScalarSlice() ?: return null
+                        createdAt = raw.toLongOrNull() ?: return null
+                    }
+                    "digest" -> {
+                        digest = scanner.readJsonString() ?: return null
+                    }
+                    "coveredBatchIds" -> {
+                        val slice = scanner.readValueSlice() ?: return null
+                        coveredBatchIds = AccountVaultLedger.json.decodeFromString(stringListSerializer, slice)
+                    }
+                    "leafBatchIds" -> {
+                        val slice = scanner.readValueSlice() ?: return null
+                        leafBatchIds = AccountVaultLedger.json.decodeFromString(stringListSerializer, slice)
+                    }
+                    "nodes" -> {
+                        if (!scanner.consumeByte('[')) return null
+                        scanner.skipWhitespace()
+                        if (!scanner.peekByte(']')) {
+                            while (true) {
+                                scanner.skipWhitespace()
+                                val nodeJson = scanner.readValueSlice() ?: return null
+                                val node = AccountVaultLedger.json.decodeFromString(nodeSerializer, nodeJson)
+                                onNode(node)
+                                nodeCount++
+                                scanner.skipWhitespace()
+                                if (scanner.consumeByte(',')) continue
+                                if (scanner.consumeByte(']')) break
+                                return null
+                            }
+                        } else {
+                            scanner.advance()
+                        }
+                    }
+                    else -> {
+                        if (!scanner.skipValue()) return null
+                    }
+                }
+                scanner.skipWhitespace()
+                if (scanner.consumeByte(',')) continue
+                if (scanner.consumeByte('}')) break
+                return null
+            }
+        } else {
+            scanner.advance()
+        }
+
+        val resolvedClock = logicalClock ?: return null
+        val resolvedActor = actorId ?: return null
+        val resolvedCreatedAt = createdAt ?: return null
+        val resolvedDigest = digest?.takeIf { it.isNotBlank() } ?: return null
+        if (schema != 1) return null
+
+        ParsedCheckpointHeader(
+            schema = schema,
+            logicalClock = resolvedClock,
+            actorId = resolvedActor,
+            createdAt = resolvedCreatedAt,
+            coveredBatchIds = coveredBatchIds,
+            leafBatchIds = leafBatchIds,
+            digest = resolvedDigest,
+            nodeCount = nodeCount,
+        )
+    }.getOrNull()
+
+    /**
+     * Streams a wire-compatible [VaultCheckpointSnapshot] JSON object directly into [sink]
+     * without holding a [List] of nodes or a full JSON [String] in heap. Returns exact UTF-8 byte count written.
+     */
+    fun writeSnapshotToSink(
+        meta: VaultCheckpointMeta,
+        withNodes: ((Iterator<VaultCheckpointNode>) -> Unit) -> Unit,
+        sink: Sink,
+    ): Long {
+        var written = 0L
+        fun emitBytes(bytes: ByteArray) {
+            sink.write(bytes)
+            written += bytes.size.toLong()
+        }
+        fun emitText(text: String) {
+            emitBytes(text.encodeToByteArray())
+        }
+
+        val prefix = buildString {
+            append("{\"schema\":")
+            append(meta.schema)
+            append(",\"logicalClock\":")
+            append(meta.logicalClock)
+            append(",\"actorId\":")
+            append(AccountVaultLedger.json.encodeToString(String.serializer(), meta.actorId))
+            append(",\"createdAt\":")
+            append(meta.createdAt)
+            append(",\"coveredBatchIds\":")
+            append(AccountVaultLedger.json.encodeToString(stringListSerializer, meta.coveredBatchIds))
+            append(",\"leafBatchIds\":")
+            append(AccountVaultLedger.json.encodeToString(stringListSerializer, meta.leafBatchIds))
+            append(",\"nodes\":[")
+        }
+        emitText(prefix)
+
+        val comma = byteArrayOf(','.code.toByte())
+        withNodes { iter ->
+            var first = true
+            while (iter.hasNext()) {
+                if (!first) emitBytes(comma) else first = false
+                emitBytes(encodeNodeUtf8(iter.next()))
+            }
+        }
+
+        val suffix = buildString {
+            append("],\"digest\":")
+            append(AccountVaultLedger.json.encodeToString(String.serializer(), meta.digest))
+            append('}')
+        }
+        emitText(suffix)
+        sink.flush()
+        return written
+    }
 
     /**
      * Computes the exact v1.8.0 snapshot [PikPakHash] digest using a two-pass streaming [RawSource],
@@ -362,6 +527,148 @@ internal object VaultSnapshotStreaming {
                 }
             }
             return depth == 0
+        }
+    }
+
+    /**
+     * Streaming RFC 8259 scanner over a [kotlinx.io.Source] using a single-byte lookahead and a
+     * reusable small [Buffer] so arbitrary multi-hundred-megabyte snapshots can be parsed with O(1) heap.
+     */
+    private class SourceUtf8JsonScanner(private val source: Source) {
+        private var hasLookahead = false
+        private var lookahead: Int = -1
+        private val tokenBuf = Buffer()
+
+        private fun peek(): Int {
+            if (!hasLookahead) {
+                lookahead = if (source.exhausted()) -1 else (source.readByte().toInt() and 0xFF)
+                hasLookahead = true
+            }
+            return lookahead
+        }
+
+        private fun nextByte(): Int {
+            val b = peek()
+            hasLookahead = false
+            return b
+        }
+
+        fun skipWhitespace() {
+            while (true) {
+                when (peek()) {
+                    0x20, 0x09, 0x0A, 0x0D -> nextByte()
+                    else -> return
+                }
+            }
+        }
+
+        fun peekByte(ch: Char): Boolean = peek() == ch.code
+
+        fun consumeByte(ch: Char): Boolean {
+            if (peek() == ch.code) {
+                nextByte()
+                return true
+            }
+            return false
+        }
+
+        fun advance() {
+            if (peek() != -1) nextByte()
+        }
+
+        fun readJsonString(): String? {
+            tokenBuf.clear()
+            if (!copyString(tokenBuf)) return null
+            return AccountVaultLedger.json.decodeFromString(String.serializer(), tokenBuf.readString())
+        }
+
+        fun readScalarSlice(): String? {
+            tokenBuf.clear()
+            var count = 0
+            while (true) {
+                val b = peek()
+                if (b == -1 || b == ','.code || b == '}'.code || b == ']'.code || b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D) {
+                    break
+                }
+                tokenBuf.writeByte(nextByte().toByte())
+                count++
+            }
+            if (count == 0) return null
+            return tokenBuf.readString()
+        }
+
+        fun readValueSlice(): String? {
+            tokenBuf.clear()
+            if (!copyValue(tokenBuf)) return null
+            return tokenBuf.readString()
+        }
+
+        fun skipValue(): Boolean = copyValue(null)
+
+        private fun copyValue(out: Buffer?): Boolean {
+            skipWhitespace()
+            val b = peek()
+            if (b == -1) return false
+            return when (b) {
+                '"'.code -> copyString(out)
+                '{'.code -> copyComposite('{'.code, '}'.code, out)
+                '['.code -> copyComposite('['.code, ']'.code, out)
+                else -> {
+                    var count = 0
+                    while (true) {
+                        val c = peek()
+                        if (c == -1 || c == ','.code || c == '}'.code || c == ']'.code || c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D) {
+                            break
+                        }
+                        val taken = nextByte()
+                        out?.writeByte(taken.toByte())
+                        count++
+                    }
+                    count > 0
+                }
+            }
+        }
+
+        private fun copyString(out: Buffer?): Boolean {
+            if (peek() != '"'.code) return false
+            out?.writeByte(nextByte().toByte()) ?: nextByte()
+            while (true) {
+                val b = nextByte()
+                if (b == -1) return false
+                out?.writeByte(b.toByte())
+                if (b == '\\'.code) {
+                    val esc = nextByte()
+                    if (esc == -1) return false
+                    out?.writeByte(esc.toByte())
+                } else if (b == '"'.code) {
+                    return true
+                }
+            }
+        }
+
+        private fun copyComposite(openCode: Int, closeCode: Int, out: Buffer?): Boolean {
+            if (peek() != openCode) return false
+            out?.writeByte(nextByte().toByte()) ?: nextByte()
+            var depth = 1
+            while (depth > 0) {
+                val b = peek()
+                if (b == -1) return false
+                when (b) {
+                    '"'.code -> if (!copyString(out)) return false
+                    openCode -> {
+                        depth++
+                        out?.writeByte(nextByte().toByte()) ?: nextByte()
+                    }
+                    closeCode -> {
+                        depth--
+                        out?.writeByte(nextByte().toByte()) ?: nextByte()
+                    }
+                    else -> {
+                        out?.writeByte(nextByte().toByte()) ?: nextByte()
+                    }
+                }
+            }
+            return true
         }
     }
 }

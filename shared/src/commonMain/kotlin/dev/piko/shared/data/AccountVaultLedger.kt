@@ -28,6 +28,9 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.Buffer
+import kotlinx.io.buffered
+import kotlinx.io.files.Path
+import kotlinx.io.files.SystemFileSystem
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
@@ -965,6 +968,115 @@ class AccountVaultLedger(
         }.getOrDefault(emptyList())
     }
 
+    internal data class FolderLightRow(
+        val nodeId: String,
+        val parentFolderId: String,
+        val name: String,
+        val createdAt: Long,
+    )
+
+    internal data class FileSourceLightRow(
+        val nodeId: String,
+        val parentFolderId: String,
+        val name: String,
+        val source: String?,
+        val restoredFileId: String?,
+    )
+
+    /**
+     * Reads only the virtual folder skeleton and per-folder `(source, fileCount)` aggregates under
+     * [parentFolderId] using SQLite indexes so grouping hundreds of thousands of reference files by
+     * source link stays within O(folders) memory.
+     */
+    internal fun readSubtreeFolderSkeletonAndSourceCounts(
+        parentFolderId: String,
+    ): Pair<List<FolderLightRow>, Map<String, Map<String, Int>>> {
+        val db = activeDbOrNull() ?: return emptyList<FolderLightRow>() to emptyMap()
+        return runCatching {
+            db.readTransaction {
+                if (!isFolderReachableInDb(db, parentFolderId)) {
+                    return@readTransaction emptyList<FolderLightRow>() to emptyMap<String, Map<String, Int>>()
+                }
+                val folders = ArrayList<FolderLightRow>()
+                val scopeFolderIds = HashSet<String>().apply { add(parentFolderId) }
+                val queue = ArrayDeque<String>().apply { addLast(parentFolderId) }
+                while (queue.isNotEmpty()) {
+                    val cur = queue.removeFirst()
+                    db.query(
+                        """
+                        SELECT node_id, name, created_at
+                        FROM vault_nodes
+                        WHERE parent_ref = ? AND deleted_at IS NULL AND kind = 'FOLDER'
+                        ORDER BY created_at ASC, node_id ASC
+                        """.trimIndent(),
+                        listOf(toParentRef(cur)),
+                    ).use { cursor ->
+                        while (cursor.next()) {
+                            val id = cursor.string(0) ?: continue
+                            val name = cursor.string(1) ?: continue
+                            val createdAt = cursor.long(2) ?: 0L
+                            val vId = VirtualVaultLocation.of(id)
+                            if (scopeFolderIds.add(vId)) {
+                                folders += FolderLightRow(id, cur, name, createdAt)
+                                queue.addLast(vId)
+                            }
+                        }
+                    }
+                }
+
+                val countsByFolder = HashMap<String, MutableMap<String, Int>>()
+                db.query(
+                    """
+                    SELECT parent_ref, COALESCE(source, ''), COUNT(*)
+                    FROM vault_nodes
+                    WHERE deleted_at IS NULL AND kind = 'FILE' AND restored_file_id IS NULL
+                    GROUP BY parent_ref, COALESCE(source, '')
+                    """.trimIndent(),
+                ).use { cursor ->
+                    while (cursor.next()) {
+                        val pRef = cursor.string(0) ?: continue
+                        val folderId = fromParentRef(pRef)
+                        if (folderId !in scopeFolderIds) continue
+                        val src = cursor.string(1).orEmpty()
+                        val cnt = (cursor.long(2) ?: 0L).toInt()
+                        if (cnt > 0) {
+                            countsByFolder.getOrPut(folderId) { LinkedHashMap() }[src] = cnt
+                        }
+                    }
+                }
+                folders to countsByFolder
+            }
+        }.getOrDefault(emptyList<FolderLightRow>() to emptyMap())
+    }
+
+    internal fun directActiveFilesLightIn(parentFolderId: String): List<FileSourceLightRow> {
+        val db = activeDbOrNull() ?: return emptyList()
+        return runCatching {
+            db.readTransaction {
+                if (!isFolderReachableInDb(db, parentFolderId)) return@readTransaction emptyList()
+                val out = ArrayList<FileSourceLightRow>()
+                db.query(
+                    """
+                    SELECT node_id, name, source, restored_file_id
+                    FROM vault_nodes
+                    WHERE parent_ref = ? AND deleted_at IS NULL AND kind = 'FILE'
+                    ORDER BY created_at ASC, node_id ASC
+                    """.trimIndent(),
+                    listOf(toParentRef(parentFolderId)),
+                ).use { cursor ->
+                    while (cursor.next()) {
+                        val id = cursor.string(0) ?: continue
+                        val name = cursor.string(1) ?: continue
+                        val src = cursor.string(2)
+                        val restored = cursor.string(3)
+                        out += FileSourceLightRow(id, parentFolderId, name, src, restored)
+                    }
+                }
+                out
+            }
+        }.getOrDefault(emptyList())
+    }
+
     /** Test/diagnostic helper returning all active reachable nodes; avoid calling on huge production datasets. */
     internal fun activeNodesSnapshot(): Map<String, NodeRecord> {
         val db = activeDbOrNull() ?: return emptyMap()
@@ -1440,6 +1552,235 @@ class AccountVaultLedger(
                 digest = digest,
             )
         }
+    }
+
+    /**
+     * Streams a wire-compatible checkpoint snapshot directly from SQLite `vault_nodes` to [destPath]
+     * on disk without materializing a [List] of nodes or full JSON [String]/[ByteArray] in heap.
+     * Safe for multi-million-node ledgers on both 512 MiB mobile and desktop heaps.
+     */
+    suspend fun exportCheckpointSnapshotToFile(
+        account: String,
+        destPath: Path,
+        minSyncedBatches: Int = 64,
+        nowMs: Long = Clock.System.now().toEpochMilliseconds(),
+        maxNodes: Int = Int.MAX_VALUE,
+    ): Pair<VaultCheckpointMeta, Long>? = withContext(Dispatchers.Default) {
+        withPikoLock(lock) {
+            val db = store.databaseFor(account) ?: return@withPikoLock null
+            if (countUnmaterializedBatches(db) > 0) return@withPikoLock null
+            if (queryCount(db, "SELECT COUNT(*) FROM vault_batches WHERE synced = 0") > 0) return@withPikoLock null
+            val materializedMeta = readBatchMetaWhere(db, "WHERE materialized = 1", emptyList())
+            if (materializedMeta.size < minSyncedBatches) return@withPikoLock null
+            val totalNodeCount = queryCount(db, "SELECT COUNT(*) FROM vault_nodes")
+            if (totalNodeCount > maxNodes) {
+                PikoLog.i(
+                    LEDGER_TAG,
+                    "Skipping checkpoint snapshot export: nodeCount=$totalNodeCount exceeds configured limit $maxNodes",
+                )
+                return@withPikoLock null
+            }
+
+            val existingCheckpoint = loadCheckpointMetaInDb(db)
+            val covered = LinkedHashSet<String>().apply {
+                existingCheckpoint?.coveredBatchIds?.let(::addAll)
+                materializedMeta.forEach { add(it.batchId) }
+            }.toList()
+            val leaves = currentLeafBatchIdsInTx(db)
+            val maxClock = maxOf(
+                existingCheckpoint?.logicalClock ?: 0L,
+                materializedMeta.maxOfOrNull { it.logicalClock } ?: 0L,
+            )
+            val actorId = store.actorIdFor(account).orEmpty().ifBlank { "checkpoint" }
+            val digest = computeCheckpointDigestFromTableInTx(
+                db = db,
+                tableName = "vault_nodes",
+                logicalClock = maxClock,
+                actorId = actorId,
+                coveredBatchIds = covered,
+                leafBatchIds = leaves,
+            )
+            val meta = VaultCheckpointMeta(
+                schema = 1,
+                logicalClock = maxClock,
+                actorId = actorId,
+                createdAt = nowMs,
+                coveredBatchIds = covered,
+                leafBatchIds = leaves,
+                digest = digest,
+            )
+            val bytesWritten = SystemFileSystem.sink(destPath).buffered().use { sink ->
+                VaultSnapshotStreaming.writeSnapshotToSink(
+                    meta = meta,
+                    withNodes = { consumer -> withCheckpointNodesCursor(db, "vault_nodes", "ORDER BY created_at ASC, node_id ASC", consumer) },
+                    sink = sink,
+                )
+            }
+            meta to bytesWritten
+        }
+    }
+
+    /**
+     * Streams a JSON checkpoint snapshot file from [filePath] directly into SQLite staging, verifies
+     * its digest streamingly, commits/merges in SQLite, and updates the lightweight projection with
+     * O(1) Java heap regardless of snapshot size.
+     */
+    suspend fun applyCheckpointSnapshotFile(
+        account: String,
+        filePath: Path,
+        remoteFileName: String? = null,
+    ): Result<VaultSnapshotApplyStats> = withContext(Dispatchers.Default) {
+        withPikoLock(lock) {
+            val db = store.databaseFor(account)
+                ?: return@withPikoLock Result.failure(IllegalStateException("Durable database unavailable for active account"))
+            runCatching {
+                val prevRealAnchors = _projection.value.realFoldersWithVault
+                var parsedHeader: ParsedCheckpointHeader? = null
+                var skippedAsCovered = false
+                var promoteReport = PromoteReport(promotedAny = false, promotedCount = 0, usedFullReplay = false, touchedFolders = emptySet())
+
+                db.transaction {
+                    db.execute("DELETE FROM vault_checkpoint_staging")
+                    val header = SystemFileSystem.source(filePath).buffered().use { source ->
+                        VaultSnapshotStreaming.parseSnapshotSource(source) { node ->
+                            upsertCheckpointNodeInTx(db, "vault_checkpoint_staging", node)
+                        }
+                    } ?: error("Malformed vault checkpoint snapshot file")
+                    parsedHeader = header
+
+                    val expectedDigest = computeCheckpointDigestFromTableInTx(
+                        db = db,
+                        tableName = "vault_checkpoint_staging",
+                        logicalClock = header.logicalClock,
+                        actorId = header.actorId,
+                        coveredBatchIds = header.coveredBatchIds,
+                        leafBatchIds = header.leafBatchIds,
+                    )
+                    require(expectedDigest.equals(header.digest, ignoreCase = true)) {
+                        "Invalid vault checkpoint digest"
+                    }
+
+                    val currentMeta = loadCheckpointMetaInDb(db)
+                    val currentCovered = currentMeta?.coveredBatchIds?.toHashSet().orEmpty()
+                    if (currentMeta != null && header.coveredBatchIds.all { it in currentCovered }) {
+                        skippedAsCovered = true
+                        db.execute("DELETE FROM vault_checkpoint_staging")
+                        if (remoteFileName != null) {
+                            recordAppliedSnapshotFileInTx(db, remoteFileName)
+                        }
+                        return@transaction
+                    }
+
+                    val incomingMeta = VaultCheckpointMeta(
+                        schema = header.schema,
+                        logicalClock = header.logicalClock,
+                        actorId = header.actorId,
+                        createdAt = header.createdAt,
+                        coveredBatchIds = header.coveredBatchIds,
+                        leafBatchIds = header.leafBatchIds,
+                        digest = header.digest,
+                    )
+                    promoteReport = commitStagedCheckpointInTx(db, currentMeta, incomingMeta, remoteFileName)
+                }
+
+                if (!skippedAsCovered) {
+                    publishProjectionLocked(account, db, bumpRevision = true)
+                }
+                val nextProj = _projection.value
+                val touched = LinkedHashSet<String>()
+                if (!skippedAsCovered) {
+                    touched += prevRealAnchors
+                    touched += nextProj.realFoldersWithVault
+                    touched += promoteReport.touchedFolders
+                }
+                VaultSnapshotApplyStats(
+                    applied = !skippedAsCovered,
+                    skippedAsCovered = skippedAsCovered,
+                    nodeCount = parsedHeader?.nodeCount ?: 0,
+                    promotedCount = promoteReport.promotedCount,
+                    pendingUnmaterializedCount = nextProj.unmaterializedCount,
+                    activeNodeCount = nextProj.activeNodeCount,
+                    touchedFolders = touched,
+                )
+            }
+        }
+    }
+
+    /**
+     * Verifies a peer snapshot file streamingly via SQLite staging and checks whether all of its
+     * covered batch IDs are strictly contained in [coveredSet] (used by concurrent compaction guard).
+     */
+    suspend fun verifySnapshotFileStrictlyCoveredBy(
+        account: String,
+        filePath: Path,
+        coveredSet: Set<String>,
+    ): Boolean = withContext(Dispatchers.Default) {
+        withPikoLock(lock) {
+            val db = store.databaseFor(account) ?: return@withPikoLock false
+            runCatching {
+                var covered = false
+                db.transaction {
+                    db.execute("DELETE FROM vault_checkpoint_staging")
+                    val header = SystemFileSystem.source(filePath).buffered().use { source ->
+                        VaultSnapshotStreaming.parseSnapshotSource(source) { node ->
+                            upsertCheckpointNodeInTx(db, "vault_checkpoint_staging", node)
+                        }
+                    }
+                    if (header != null && header.coveredBatchIds.all { it in coveredSet }) {
+                        val expected = computeCheckpointDigestFromTableInTx(
+                            db = db,
+                            tableName = "vault_checkpoint_staging",
+                            logicalClock = header.logicalClock,
+                            actorId = header.actorId,
+                            coveredBatchIds = header.coveredBatchIds,
+                            leafBatchIds = header.leafBatchIds,
+                        )
+                        covered = expected.equals(header.digest, ignoreCase = true)
+                    }
+                    db.execute("DELETE FROM vault_checkpoint_staging")
+                }
+                covered
+            }.getOrDefault(false)
+        }
+    }
+
+    /**
+     * Records a freshly exported snapshot directly from `vault_nodes` into `vault_checkpoint_nodes`
+     * in SQL (zero heap copy) and prunes covered synced non-leaf batches.
+     */
+    fun retireCoveredSyncedBatchesFromCurrentNodes(
+        account: String,
+        meta: VaultCheckpointMeta,
+        remoteFileName: String? = null,
+    ) = withPikoLock(lock) {
+        val db = store.databaseFor(account) ?: return@withPikoLock
+        runCatching {
+            db.transaction {
+                val actualDigest = computeCheckpointDigestFromTableInTx(
+                    db = db,
+                    tableName = "vault_nodes",
+                    logicalClock = meta.logicalClock,
+                    actorId = meta.actorId,
+                    coveredBatchIds = meta.coveredBatchIds,
+                    leafBatchIds = meta.leafBatchIds,
+                )
+                if (!actualDigest.equals(meta.digest, ignoreCase = true)) return@transaction
+                db.execute("DELETE FROM vault_checkpoint_nodes")
+                db.execute("INSERT INTO vault_checkpoint_nodes SELECT * FROM vault_nodes")
+                writeCheckpointMetaInTx(db, meta)
+                db.execute("DELETE FROM vault_checkpoint")
+                if (remoteFileName != null) {
+                    recordAppliedSnapshotFileInTx(db, remoteFileName)
+                }
+                val leafSet = meta.leafBatchIds.toHashSet()
+                for (cid in meta.coveredBatchIds) {
+                    if (cid !in leafSet) {
+                        db.execute("DELETE FROM vault_batches WHERE batch_id = ? AND synced = 1", listOf(cid))
+                    }
+                }
+            }
+            reloadSyncSummaryOnlyLocked(account, db)
+        }.logFailure(LEDGER_TAG, "Failed to record local vault checkpoint from current nodes")
     }
 
     suspend fun applyCheckpointSnapshot(
@@ -2528,12 +2869,21 @@ class AccountVaultLedger(
         coveredBatchIds = coveredBatchIds,
         leafBatchIds = leafBatchIds,
     ) { consumer ->
+        withCheckpointNodesCursor(db, tableName, "ORDER BY node_id ASC", consumer)
+    }
+
+    private fun withCheckpointNodesCursor(
+        db: PikoTreeDatabase,
+        tableName: String,
+        orderByClause: String,
+        consumer: (Iterator<VaultCheckpointNode>) -> Unit,
+    ) {
         db.query(
             """
             SELECT node_id, kind, parent_ref, name, size, gcid, source, meta_json, restored_file_id,
                    created_at, updated_at, updated_clock, updated_actor, deleted_at, deleted_clock, deleted_actor
             FROM $tableName
-            ORDER BY node_id ASC
+            $orderByClause
             """.trimIndent(),
         ).use { cursor ->
             val iter = object : Iterator<VaultCheckpointNode> {

@@ -164,6 +164,10 @@ interface DriveService {
     suspend fun originalImageUrl(fileId: String): String?
     suspend fun uploadBytes(parentId: String, name: String, bytes: ByteArray): Result<String>
     suspend fun readBytes(fileId: String): Result<ByteArray>
+    suspend fun uploadFile(parentId: String, name: String, sourcePath: kotlinx.io.files.Path, size: Long): Result<String> =
+        Result.failure(UnsupportedOperationException("Streaming file upload unavailable"))
+    suspend fun downloadToFile(fileId: String, destPath: kotlinx.io.files.Path): Result<Long> =
+        Result.failure(UnsupportedOperationException("Streaming file download unavailable"))
     suspend fun folderNamed(parentId: String, name: String): Result<String>
     suspend fun sampleCid(fileId: String): Result<String>
     suspend fun instantCreate(file: ResolvedFile, parentId: String, source: String? = null, notifyChange: Boolean = true): Result<String>
@@ -447,6 +451,10 @@ open class PikoDriveRepository(
     override suspend fun originalImageUrl(fileId: String): String? = mutationExecutor.originalImageUrl(fileId)
     override suspend fun uploadBytes(parentId: String, name: String, bytes: ByteArray): Result<String> = mutationExecutor.uploadBytes(parentId, name, bytes)
     override suspend fun readBytes(fileId: String): Result<ByteArray> = mutationExecutor.readBytes(fileId)
+    override suspend fun uploadFile(parentId: String, name: String, sourcePath: kotlinx.io.files.Path, size: Long): Result<String> =
+        mutationExecutor.uploadFile(parentId, name, sourcePath, size)
+    override suspend fun downloadToFile(fileId: String, destPath: kotlinx.io.files.Path): Result<Long> =
+        mutationExecutor.downloadToFile(fileId, destPath)
     override suspend fun folderNamed(parentId: String, name: String): Result<String> = mutationExecutor.folderNamed(parentId, name)
     override suspend fun sampleCid(fileId: String): Result<String> = mutationExecutor.sampleCid(fileId)
     override suspend fun instantCreate(file: ResolvedFile, parentId: String, source: String?, notifyChange: Boolean): Result<String> =

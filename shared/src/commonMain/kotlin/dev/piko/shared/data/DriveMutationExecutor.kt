@@ -40,7 +40,11 @@ import io.github.nihildigit.pikpak.starFiles
 import io.github.nihildigit.pikpak.startUpload
 import io.github.nihildigit.pikpak.streamRangeFromUrl
 import io.github.nihildigit.pikpak.unstarFiles
+import io.ktor.utils.io.readAvailable
 import io.ktor.utils.io.toByteArray
+import kotlinx.io.buffered
+import kotlinx.io.files.Path
+import kotlinx.io.files.SystemFileSystem
 import kotlin.jvm.JvmMultifileClass
 import kotlin.jvm.JvmName
 import kotlin.time.Duration
@@ -634,6 +638,86 @@ internal class DriveMutationExecutor(
         return readSmallFileBytes(asked, fileId)
     }
 
+    suspend fun downloadToFile(fileId: String, destPath: Path): Result<Long> =
+        withContext(Dispatchers.Default) {
+            runSuspendCatching { downloadToFile(ctx.requireClient(), fileId, destPath) }
+        }
+
+    internal suspend fun downloadToFile(asked: PikPakClient, fileId: String, destPath: Path): Long {
+        requireCloudFileIds(listOf(fileId))
+        return streamFileToDisk(asked, fileId, destPath)
+    }
+
+    suspend fun uploadFile(parentId: String, name: String, sourcePath: Path, size: Long): Result<String> =
+        withContext(Dispatchers.Default) {
+            runSuspendCatching { uploadFile(ctx.requireClient(), parentId, name, sourcePath, size) }
+        }
+
+    internal suspend fun uploadFile(asked: PikPakClient, parentId: String, name: String, sourcePath: Path, size: Long): String {
+        requireCloudFileIds(listOf(parentId))
+        val gcid = SystemFileSystem.source(sourcePath).buffered().use { source ->
+            PikPakHash.fromSource(source, size)
+        }
+        fun recordUploadedInTree(fileId: String) {
+            withPikoLock(ctx.index.treeStateLock) {
+                if (ctx.clientManager.currentClient.value === asked) {
+                    ctx.index.driveTreeIndex.putFiles(
+                        listOf(FileStat(id = fileId, parentId = parentId, name = name, kind = FileKind.FILE, hash = gcid, size = size.toString())),
+                    )
+                }
+            }
+        }
+        val session = try {
+            when (val start = asked.startUpload(parentId, name, size, gcid)) {
+                is UploadStart.Instant -> return start.fileId.also(::recordUploadedInTree)
+                is UploadStart.Pending -> start.session
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            PikoLog.w(DRIVE_REPO_TAG, "Streaming file upload init failed in ${logFolder(parentId)} (size=$size, error=${e::class.simpleName})", e)
+            throw e
+        }
+        var lastError: Throwable? = null
+        try {
+            for (attempt in 0 until UPLOAD_BYTES_ATTEMPTS) {
+                try {
+                    asked.continueUpload(
+                        session,
+                        open = { offset: Long ->
+                            val src = SystemFileSystem.source(sourcePath).buffered()
+                            if (offset > 0L) src.skip(offset)
+                            src
+                        },
+                        onProgress = {},
+                        freshSession = attempt == 0,
+                    )
+                    recordUploadedInTree(session.fileId)
+                    return session.fileId
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    lastError = e
+                    if (e is PikPakException || attempt == UPLOAD_BYTES_ATTEMPTS - 1) throw e
+                    delay(LINK_RETRY_DELAYS.getOrElse(attempt) { 1.seconds })
+                }
+            }
+            throw lastError ?: error(tr("上传失败", "Upload failed", "アップロードに失敗しました", "업로드 실패", "上傳失敗"))
+        } catch (e: Throwable) {
+            if (e !is CancellationException) {
+                PikoLog.w(
+                    DRIVE_REPO_TAG,
+                    "Streaming file part upload failed in ${logFolder(parentId)} (id=${session.fileId}, host=${session.endpoint}, size=$size, error=${e::class.simpleName})",
+                    e,
+                )
+            }
+            withContext(NonCancellable) {
+                runSuspendCatching { asked.cancelUpload(session) }
+            }
+            throw e
+        }
+    }
+
     suspend fun folderNamed(parentId: String, name: String): Result<String> {
         ctx.listing.localRealChildrenIfClean(parentId)
             ?.firstOrNull { it.isFolder && it.name == name && !it.trashed }
@@ -1032,6 +1116,77 @@ internal class DriveMutationExecutor(
                     throw terminalError
                 }
                 PikoLog.d(DRIVE_REPO_TAG, "Retrying small file read: ${diagnostic(attempt + 1)}, reason=$reason")
+                wait(LINK_RETRY_DELAYS[attempt])
+            }
+            error("Unreachable")
+        }
+
+        internal suspend fun streamFileToDisk(
+            asked: PikPakClient,
+            fileId: String,
+            destPath: Path,
+            wait: suspend (Duration) -> Unit = { delay(it) },
+        ): Long {
+            var detail: FileDetail? = null
+            var lastError: Throwable? = null
+            fun diagnostic(attempts: Int): String =
+                "id=$fileId, phase=${detail?.phase}, size=${detail?.size}, links=${detail?.links?.keys}, " +
+                    "hasWebLink=${detail?.webContentLink?.isNotBlank() == true}, attempts=$attempts"
+
+            for (attempt in 0..LINK_RETRY_DELAYS.size) {
+                lastError = null
+                try {
+                    val current = asked.getFile(fileId)
+                    detail = current
+                    val url = current.downloadUrl
+                        ?: current.links.values.firstOrNull { it.url.isNotBlank() }?.url
+                        ?: current.webContentLink.takeIf { it.isNotBlank() }
+                    if (url != null) {
+                        val size = current.size.toLongOrNull() ?: error(
+                            tr("文件大小未知", "Unknown file size", "ファイルサイズが不明です", "파일 크기를 알 수 없습니다", "檔案大小未知"),
+                        )
+                        if (size == 0L) {
+                            SystemFileSystem.sink(destPath).close()
+                            return 0L
+                        }
+                        return asked.streamRangeFromUrl(url, start = 0L, length = size, {}) { stream ->
+                            var written = 0L
+                            val buf = ByteArray(64 * 1024)
+                            SystemFileSystem.sink(destPath).buffered().use { sink ->
+                                while (true) {
+                                    val n = stream.channel.readAvailable(buf, 0, buf.size)
+                                    if (n < 0) break
+                                    if (n > 0) {
+                                        sink.write(buf, 0, n)
+                                        written += n.toLong()
+                                    }
+                                }
+                                sink.flush()
+                            }
+                            written
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    lastError = e
+                    if (!isRetryableSmallFileFailure(e)) {
+                        PikoLog.w(DRIVE_REPO_TAG, "Streaming file download failed: ${diagnostic(attempt + 1)}, error=${e::class.simpleName}", e)
+                        throw e
+                    }
+                }
+                val reason = lastError?.let { error ->
+                    (error as? PikPakException)?.let { "${it::class.simpleName}(${it.httpStatus} ${it.errorMessage})" }
+                        ?: "${error::class.simpleName}: ${error.message}"
+                } ?: "empty_download_url"
+                if (attempt == LINK_RETRY_DELAYS.size) {
+                    val terminalError = lastError ?: IllegalStateException(
+                        tr("未获取到下载链接", "Download link unavailable", "ダウンロードリンクを取得できません", "다운로드 링크를 가져올 수 없습니다", "無法取得下載連結"),
+                    )
+                    PikoLog.w(DRIVE_REPO_TAG, "Streaming file download exhausted retries: ${diagnostic(attempt + 1)}, reason=$reason", lastError)
+                    throw terminalError
+                }
+                PikoLog.d(DRIVE_REPO_TAG, "Retrying streaming file download: ${diagnostic(attempt + 1)}, reason=$reason")
                 wait(LINK_RETRY_DELAYS[attempt])
             }
             error("Unreachable")
