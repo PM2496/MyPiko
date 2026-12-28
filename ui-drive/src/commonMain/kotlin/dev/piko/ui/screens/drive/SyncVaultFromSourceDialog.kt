@@ -97,6 +97,8 @@ internal fun SyncVaultFromSourceDialog(
             selectedShareIds = emptySet()
             discovering = false
         } else {
+            // Pull latest cloud cursors in the background while discovering local share links.
+            scope.launch { services.shareSyncCursorSync.syncNow() }
             val found = VaultShareIncrementalSync.discoverShareSources(ledger, folderId)
             sources = found
             // Default: select all links when <= 10 (or first link if single); user can toggle any/all.
@@ -688,6 +690,8 @@ internal fun SyncVaultFromSourceDialog(
                     batchStepLabel = ""
                     syncJob = scope.launch {
                         try {
+                            // Ensure we have the freshest cloud share-sync cursors before checking feeds.
+                            services.shareSyncCursorSync.syncNow()
                             val allTouched = LinkedHashSet<String>()
                             var totalAdded = 0
                             var totalSkipped = 0
@@ -771,6 +775,8 @@ internal fun SyncVaultFromSourceDialog(
                             if (allTouched.isNotEmpty()) {
                                 driveRepo.applyChange(DriveChange.ContentsChanged(allTouched))
                             }
+                            // Immediately push newly advanced cursors to cloud for other devices.
+                            scope.launch { services.shareSyncCursorSync.syncNow() }
 
                             if (isSingle && singleOutcome != null) {
                                 val outcome = singleOutcome

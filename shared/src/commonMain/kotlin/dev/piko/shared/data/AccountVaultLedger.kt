@@ -363,6 +363,9 @@ class AccountVaultLedger(
     private val _localBatchSignal = MutableSharedFlow<String>(extraBufferCapacity = 16)
     val localBatchSignal: SharedFlow<String> = _localBatchSignal.asSharedFlow()
 
+    private val _shareSyncCursorSignal = MutableSharedFlow<String>(extraBufferCapacity = 16)
+    val shareSyncCursorSignal: SharedFlow<String> = _shareSyncCursorSignal.asSharedFlow()
+
     fun isReadyFor(account: String): Boolean = _projection.value.account == account
 
     suspend fun awaitReady(account: String, timeoutMillis: Long = 5_000L): Boolean {
@@ -1332,25 +1335,103 @@ class AccountVaultLedger(
             db.readTransaction {
                 db.scalarString(
                     "SELECT value FROM vault_ledger_meta WHERE key = ?",
-                    listOf("share_sync_cursor_v2:$cleanId:$targetFolderId"),
+                    listOf("$SHARE_SYNC_CURSOR_KEY_PREFIX$cleanId:$targetFolderId"),
                 )?.toLongOrNull()
             }
         }.getOrNull()
     }
 
-    /** Persists the latest `ShareUpdateRecord.autoId` watermark for `(shareId, targetFolderId)`. */
+    /** Persists the latest `ShareUpdateRecord.autoId` watermark monotonically for `(shareId, targetFolderId)`. */
     fun saveShareSyncCursor(shareId: String, targetFolderId: String, autoId: Long) {
         val cleanId = shareId.trim()
         if (cleanId.isEmpty() || autoId <= 0L) return
         val db = activeDbOrNull() ?: return
+        val account = _projection.value.account
+        var raised = false
         runCatching {
             db.transaction {
-                db.execute(
-                    "INSERT OR REPLACE INTO vault_ledger_meta(key, value) VALUES (?, ?)",
-                    listOf("share_sync_cursor_v2:$cleanId:$targetFolderId", autoId.toString()),
-                )
+                val key = "$SHARE_SYNC_CURSOR_KEY_PREFIX$cleanId:$targetFolderId"
+                val existing = db.scalarString(
+                    "SELECT value FROM vault_ledger_meta WHERE key = ?",
+                    listOf(key),
+                )?.toLongOrNull() ?: 0L
+                if (autoId > existing) {
+                    db.execute(
+                        "INSERT OR REPLACE INTO vault_ledger_meta(key, value) VALUES (?, ?)",
+                        listOf(key, autoId.toString()),
+                    )
+                    raised = true
+                }
             }
         }
+        if (raised && !account.isNullOrBlank()) {
+            _shareSyncCursorSignal.tryEmit(account)
+        }
+    }
+
+    /** Returns all local `shareId:targetFolderId -> autoId` watermarks for cloud multi-device sync. */
+    fun listAllShareSyncCursors(): Map<String, Long> {
+        val db = activeDbOrNull() ?: return emptyMap()
+        return runCatching {
+            db.readTransaction {
+                val out = LinkedHashMap<String, Long>()
+                db.query(
+                    "SELECT key, value FROM vault_ledger_meta WHERE key LIKE ? ORDER BY key",
+                    listOf("$SHARE_SYNC_CURSOR_KEY_PREFIX%"),
+                ).use { cursor ->
+                    while (cursor.next()) {
+                        val rawKey = cursor.string(0) ?: continue
+                        if (!rawKey.startsWith(SHARE_SYNC_CURSOR_KEY_PREFIX)) continue
+                        val suffix = rawKey.removePrefix(SHARE_SYNC_CURSOR_KEY_PREFIX)
+                        val autoId = cursor.string(1)?.toLongOrNull() ?: continue
+                        if (suffix.isNotEmpty() && autoId > 0L) {
+                            out[suffix] = autoId
+                        }
+                    }
+                }
+                out
+            }
+        }.getOrDefault(emptyMap())
+    }
+
+    /**
+     * Monotonically merges remote `shareId:targetFolderId -> autoId` watermarks into local SQLite
+     * (taking `max(local, remote)` per key) and returns the complete merged map.
+     */
+    fun mergeShareSyncCursors(remote: Map<String, Long>): Map<String, Long> {
+        val db = activeDbOrNull() ?: return emptyMap()
+        return runCatching {
+            db.transaction {
+                val merged = LinkedHashMap<String, Long>()
+                db.query(
+                    "SELECT key, value FROM vault_ledger_meta WHERE key LIKE ? ORDER BY key",
+                    listOf("$SHARE_SYNC_CURSOR_KEY_PREFIX%"),
+                ).use { cursor ->
+                    while (cursor.next()) {
+                        val rawKey = cursor.string(0) ?: continue
+                        if (!rawKey.startsWith(SHARE_SYNC_CURSOR_KEY_PREFIX)) continue
+                        val suffix = rawKey.removePrefix(SHARE_SYNC_CURSOR_KEY_PREFIX)
+                        val autoId = cursor.string(1)?.toLongOrNull() ?: continue
+                        if (suffix.isNotEmpty() && autoId > 0L) {
+                            merged[suffix] = autoId
+                        }
+                    }
+                }
+                for ((suffix, remoteAutoId) in remote) {
+                    val cleanSuffix = suffix.trim()
+                    if (cleanSuffix.isEmpty() || remoteAutoId <= 0L) continue
+                    val localAutoId = merged[cleanSuffix] ?: 0L
+                    if (remoteAutoId > localAutoId) {
+                        merged[cleanSuffix] = remoteAutoId
+                        db.execute(
+                            "INSERT OR REPLACE INTO vault_ledger_meta(key, value) VALUES (?, ?)",
+                            listOf("$SHARE_SYNC_CURSOR_KEY_PREFIX$cleanSuffix", remoteAutoId.toString()),
+                        )
+                    }
+                }
+                merged
+            }
+        }.getOrDefault(emptyMap())
     }
 
     /** Clears the saved update cursor for `(shareId, targetFolderId)`. */
@@ -3719,6 +3800,7 @@ class AccountVaultLedger(
     }
 
     companion object {
+        private const val SHARE_SYNC_CURSOR_KEY_PREFIX = "share_sync_cursor_v2:"
         internal val json = Json {
             ignoreUnknownKeys = true
             encodeDefaults = true

@@ -1415,4 +1415,74 @@ class VaultOpsSyncResilienceAndScaleTest {
             workDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun shareSyncCursorSyncReplicatesMonotonicallyAcrossDevices() = smoke { scope ->
+        val workA = Files.createTempDirectory("piko-cursor-sync-a").toFile()
+        val workB = Files.createTempDirectory("piko-cursor-sync-b").toFile()
+        try {
+            val server = FakePikPakServer()
+            val acct = "cursor-sync@piko.dev"
+            val http = server.httpClient()
+            val providerA = server.provider(makeClient(http, acct))
+            val providerB = server.provider(makeClient(http, acct))
+            val repoA = PikoDriveRepository(providerA, MemoryPreferences(), durableDatabaseFactory = DesktopPikoTreeDatabaseFactory(workA))
+            val repoB = PikoDriveRepository(providerB, MemoryPreferences(), durableDatabaseFactory = DesktopPikoTreeDatabaseFactory(workB))
+            val ledgerA = requireNotNull(repoA.vaultLedger)
+            val ledgerB = requireNotNull(repoB.vaultLedger)
+            // Initialize both ledgers for `acct`.
+            ledgerA.applyLocalOps(acct, emptyList(), nowMs = 1L).getOrThrow()
+            ledgerB.applyLocalOps(acct, emptyList(), nowMs = 1L).getOrThrow()
+            assertTrue(ledgerA.awaitReady(acct))
+            assertTrue(ledgerB.awaitReady(acct))
+
+            var cloudPayload: String? = null
+            val fakeRemote = object : dev.piko.shared.sync.RemoteSettingsStore {
+                override suspend fun read(account: String): String? = cloudPayload
+                override suspend fun write(account: String, content: String, timestampMillis: Long) {
+                    cloudPayload = content
+                }
+            }
+
+            try {
+                val syncA = dev.piko.shared.sync.ShareSyncCursorSync(providerA, repoA, fakeRemote, scope, MutableStateFlow(true))
+                val syncB = dev.piko.shared.sync.ShareSyncCursorSync(providerB, repoB, fakeRemote, scope, MutableStateFlow(true))
+
+                // Device A saves two cursors and pushes to cloud.
+                ledgerA.saveShareSyncCursor("SH1", "vdir:f1", 100L)
+                ledgerA.saveShareSyncCursor("SH2", "vdir:f1", 200L)
+                // Monotonic guard: saving a lower autoId must not regress!
+                ledgerA.saveShareSyncCursor("SH1", "vdir:f1", 50L)
+                assertEquals(100L, ledgerA.getShareSyncCursor("SH1", "vdir:f1"))
+
+                assertTrue(syncA.syncNow())
+                assertNotNull(cloudPayload)
+
+                // Device B has a higher cursor for SH1 and a brand-new SH3; syncing merges max(A, B) and pushes!
+                ledgerB.saveShareSyncCursor("SH1", "vdir:f1", 150L)
+                ledgerB.saveShareSyncCursor("SH3", "vdir:f2", 300L)
+                assertTrue(syncB.syncNow())
+                assertEquals(150L, ledgerB.getShareSyncCursor("SH1", "vdir:f1"))
+                assertEquals(200L, ledgerB.getShareSyncCursor("SH2", "vdir:f1"))
+                assertEquals(300L, ledgerB.getShareSyncCursor("SH3", "vdir:f2"))
+
+                // Device A pulls back the merged cloud state -> gets SH1=150 and SH3=300!
+                assertTrue(syncA.syncNow())
+                assertEquals(150L, ledgerA.getShareSyncCursor("SH1", "vdir:f1"))
+                assertEquals(200L, ledgerA.getShareSyncCursor("SH2", "vdir:f1"))
+                assertEquals(300L, ledgerA.getShareSyncCursor("SH3", "vdir:f2"))
+
+                // Future unsupported version in cloud must not be overwritten!
+                cloudPayload = """{"version":99,"cursors":{"SH1:vdir:f1":999}}"""
+                assertTrue(syncA.syncNow())
+                assertTrue(cloudPayload!!.contains("\"version\":99"))
+            } finally {
+                repoA.durableStore?.close()
+                repoB.durableStore?.close()
+            }
+        } finally {
+            workA.deleteRecursively()
+            workB.deleteRecursively()
+        }
+    }
 }

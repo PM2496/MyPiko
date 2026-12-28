@@ -232,6 +232,8 @@ class PikoServices(
         .also { it.start() }
     val vaultOpsSync = dev.piko.shared.sync.VaultOpsSync(clientManager, driveRepository, backgroundScope, preferences.settingsSyncFlow)
         .also { it.start() }
+    val shareSyncCursorSync = dev.piko.shared.sync.ShareSyncCursorSync(clientManager, driveRepository, backgroundScope, preferences.settingsSyncFlow)
+        .also { it.start() }
     val pinnedTabSync = PinnedTabSync(clientManager, driveRepository, driveWorkspace.pinnedTabs, backgroundScope, preferences.settingsSyncFlow)
         .also { it.start() }
     val mediaLibrarySync = dev.piko.shared.sync.MediaLibrarySync(
@@ -266,6 +268,7 @@ class PikoServices(
             launch { vaultTreeSync.syncNow() }
             launch { vaultStarSync.syncNow() }
             launch { vaultOpsSync.syncNow() }
+            launch { shareSyncCursorSync.syncNow() }
             launch { sourceLedgerSync.syncNow() }
             launch { archivePasswordSync?.syncNow() }
             launch { metaTubeSync?.syncNow() }
@@ -296,6 +299,7 @@ class PikoServices(
                     mediaLibrarySync.syncNow()
                     subtitleCalibrationSync.syncNow()
                     vaultOpsSync.syncIfEnabled()
+                    shareSyncCursorSync.syncNow()
                     settingsSync.syncNow()
                     metaTubeSync?.syncNow()
                 }
