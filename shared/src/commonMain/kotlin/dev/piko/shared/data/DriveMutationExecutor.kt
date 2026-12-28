@@ -685,9 +685,7 @@ internal class DriveMutationExecutor(
                     asked.continueUpload(
                         session,
                         open = { offset: Long ->
-                            val src = SystemFileSystem.source(sourcePath).buffered()
-                            if (offset > 0L) src.skip(offset)
-                            src
+                            dev.piko.shared.upload.openRawSourceAtOffset(sourcePath, offset)
                         },
                         onProgress = {},
                         freshSession = attempt == 0,

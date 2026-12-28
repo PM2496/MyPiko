@@ -17,7 +17,7 @@ import platform.posix.*
 fun createIosUploadSources(directories: IosAppDirectories): AppDirectoryUploadSources =
     AppDirectoryUploadSources(directories.downloads, IosUploadFileAccess)
 
-private object IosUploadFileAccess : UploadFileAccess {
+internal object IosUploadFileAccess : UploadFileAccess {
     override fun modifiedAtMs(path: String): Long {
         val fd = openRegular(path)
         return try {
