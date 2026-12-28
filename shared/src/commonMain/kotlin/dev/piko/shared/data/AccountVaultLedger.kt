@@ -1183,7 +1183,7 @@ class AccountVaultLedger(
             db.readTransaction {
                 db.scalarString(
                     "SELECT value FROM vault_ledger_meta WHERE key = ?",
-                    listOf("share_sync_cursor:$cleanId:$targetFolderId"),
+                    listOf("share_sync_cursor_v2:$cleanId:$targetFolderId"),
                 )?.toLongOrNull()
             }
         }.getOrNull()
@@ -1198,10 +1198,75 @@ class AccountVaultLedger(
             db.transaction {
                 db.execute(
                     "INSERT OR REPLACE INTO vault_ledger_meta(key, value) VALUES (?, ?)",
-                    listOf("share_sync_cursor:$cleanId:$targetFolderId", autoId.toString()),
+                    listOf("share_sync_cursor_v2:$cleanId:$targetFolderId", autoId.toString()),
                 )
             }
         }
+    }
+
+    /** Clears the saved update cursor for `(shareId, targetFolderId)`. */
+    fun clearShareSyncCursor(shareId: String, targetFolderId: String) {
+        val cleanId = shareId.trim()
+        if (cleanId.isEmpty()) return
+        val db = activeDbOrNull() ?: return
+        runCatching {
+            db.transaction {
+                db.execute(
+                    "DELETE FROM vault_ledger_meta WHERE key = ?",
+                    listOf("share_sync_cursor_v2:$cleanId:$targetFolderId"),
+                )
+            }
+        }
+    }
+
+    /**
+     * Returns the latest `created_at` epoch millis among active reference files from [shareId] inside
+     * [parentFolderId]'s subtree, used as a safe first-run time cutoff so fast-update sync skips
+     * years-old historical events that predate the initial save.
+     */
+    internal fun latestFileCreatedAtForShare(parentFolderId: String, shareId: String): Long? {
+        val cleanId = shareId.trim()
+        if (cleanId.isEmpty()) return null
+        val db = activeDbOrNull() ?: return null
+        return runCatching {
+            db.readTransaction {
+                if (!isFolderReachableInDb(db, parentFolderId)) return@readTransaction null
+                val scopeFolderIds = HashSet<String>().apply { add(parentFolderId) }
+                val queue = ArrayDeque<String>().apply { addLast(parentFolderId) }
+                while (queue.isNotEmpty()) {
+                    val cur = queue.removeFirst()
+                    db.query(
+                        "SELECT node_id FROM vault_nodes WHERE parent_ref = ? AND deleted_at IS NULL AND kind = 'FOLDER'",
+                        listOf(toParentRef(cur)),
+                    ).use { cursor ->
+                        while (cursor.next()) {
+                            val id = cursor.string(0) ?: continue
+                            val vId = VirtualVaultLocation.of(id)
+                            if (scopeFolderIds.add(vId)) queue.addLast(vId)
+                        }
+                    }
+                }
+                var latest = 0L
+                val likePattern = "%$cleanId%"
+                db.query(
+                    """
+                    SELECT parent_ref, MAX(created_at)
+                    FROM vault_nodes
+                    WHERE deleted_at IS NULL AND kind = 'FILE' AND restored_file_id IS NULL AND source LIKE ?
+                    GROUP BY parent_ref
+                    """.trimIndent(),
+                    listOf(likePattern),
+                ).use { cursor ->
+                    while (cursor.next()) {
+                        val pRef = cursor.string(0) ?: continue
+                        if (fromParentRef(pRef) !in scopeFolderIds) continue
+                        val maxTs = cursor.long(1) ?: 0L
+                        if (maxTs > latest) latest = maxTs
+                    }
+                }
+                latest.takeIf { it > 0L }
+            }
+        }.getOrNull()
     }
 
     /** Test/diagnostic helper returning all active reachable nodes; avoid calling on huge production datasets. */

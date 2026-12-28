@@ -1157,8 +1157,8 @@ class VaultOpsSyncResilienceAndScaleTest {
                                 fileCount = 2,
                                 fileIds = "rfNew42,rNewDrop",
                                 folderName = "Dir_42",
-                                // Simulate PikPak including owner's private parent path prefix!
-                                folderPath = "/OwnerPrivateRoot/BigShare/Dir_42",
+                                // Simulate PikPak including owner's private parent path + leaf file name!
+                                folderPath = "/OwnerPrivateRoot/BigShare/Dir_42/new_42.mp4",
                             ),
                         ),
                         nextPageToken = "",

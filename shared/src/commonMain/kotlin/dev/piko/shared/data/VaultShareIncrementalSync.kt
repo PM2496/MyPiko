@@ -7,6 +7,7 @@ import io.github.nihildigit.pikpak.FileStat
 import io.github.nihildigit.pikpak.ShareUpdateRecord
 import io.github.nihildigit.pikpak.shareIdFromUrl
 import kotlin.time.Clock
+import kotlin.time.Instant
 import kotlin.time.TimeSource
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -41,6 +42,7 @@ object VaultShareIncrementalSync {
     private const val PIPELINE_CAPACITY = 2
     private const val MAX_UPDATE_PAGES = 10
     private const val UPDATE_PAGE_SIZE = 50
+    private const val FIRST_RUN_TIME_SAFETY_MARGIN_MS = 24L * 60L * 60L * 1000L
 
     enum class SyncMode {
         /** Queries PikPak's share update feed + `newIds` and walks only changed branches. */
@@ -94,6 +96,7 @@ object VaultShareIncrementalSync {
         val usedMode: SyncMode,
         val serverUpdatesChecked: Int,
         val serverUpdatesAvailable: Boolean,
+        val fastPathUnresolvedCount: Int = 0,
         val followedNow: Boolean,
         val foldersScanned: Int,
         val filesScanned: Int,
@@ -212,12 +215,21 @@ object VaultShareIncrementalSync {
                 }
 
             val lastCursor = ledger.getShareSyncCursor(cleanShareId, targetFolderId)
+            val firstRunCutoffMs = if (lastCursor == null) {
+                ledger.latestFileCreatedAtForShare(targetFolderId, cleanShareId)
+                    ?.let { (it - FIRST_RUN_TIME_SAFETY_MARGIN_MS).coerceAtLeast(0L) }
+            } else {
+                null
+            }
             val updatesPage = dataSource.shareUpdatesForShare(cleanShareId, pageToken = "", pageSize = UPDATE_PAGE_SIZE).getOrNull()
             val records = updatesPage?.records.orEmpty()
-            val pendingSinceCursor = if (lastCursor != null) {
-                records.count { it.autoId > lastCursor }
-            } else {
-                records.size
+            val pendingSinceCursor = when {
+                lastCursor != null -> records.count { it.autoId > lastCursor }
+                firstRunCutoffMs != null -> records.count { rec ->
+                    val ts = parseIsoMillis(rec.updatedAt) ?: parseIsoMillis(rec.createdAt)
+                    ts == null || ts >= firstRunCutoffMs
+                }
+                else -> records.size
             }
 
             PikoLog.i(
@@ -355,7 +367,9 @@ object VaultShareIncrementalSync {
             var usedMode = mode
             var serverUpdatesChecked = 0
             var serverUpdatesAvailable = false
+            var fastPathUnresolvedCount = 0
             var highestUpdateAutoId = 0L
+            var allowSaveCursor = false
 
             val hasSubfolderScope = !selectedRootFolderIds.isNullOrEmpty()
             val effectiveBaseRemoteId = if (stripSingleRoot) singleRootFolder!!.id else ""
@@ -390,12 +404,21 @@ object VaultShareIncrementalSync {
             } else if (mode == SyncMode.FAST_UPDATES) {
                 onProgress(SyncProgress(0, 0, 0, 0, 0, shareTitle, phaseLabel = "fast_probe"))
                 val lastCursor = ledger.getShareSyncCursor(cleanShareId, targetFolderId)
+                // On first run (no cursor yet), stop scanning historical review records older than
+                // (latest local saved file timestamp - 24h) so we don't chase years-old history.
+                val firstRunCutoffMs = if (lastCursor == null) {
+                    ledger.latestFileCreatedAtForShare(targetFolderId, cleanShareId)
+                        ?.let { (it - FIRST_RUN_TIME_SAFETY_MARGIN_MS).coerceAtLeast(0L) }
+                } else {
+                    null
+                }
                 val collectedRecords = ArrayList<ShareUpdateRecord>()
                 var pageToken = ""
                 var pageIdx = 0
-                var reachedCursor = false
+                var reachedWatermark = false
+                var skippedOldByTime = 0
                 var feedCallSucceeded = false
-                while (pageIdx < MAX_UPDATE_PAGES && !reachedCursor) {
+                while (pageIdx < MAX_UPDATE_PAGES && !reachedWatermark) {
                     currentCoroutineContext().ensureActive()
                     val page = dataSource.shareUpdatesForShare(cleanShareId, pageToken = pageToken, pageSize = UPDATE_PAGE_SIZE).getOrNull()
                         ?: break
@@ -404,8 +427,16 @@ object VaultShareIncrementalSync {
                     for (rec in page.records) {
                         if (rec.autoId > highestUpdateAutoId) highestUpdateAutoId = rec.autoId
                         if (lastCursor != null && rec.autoId > 0L && rec.autoId <= lastCursor) {
-                            reachedCursor = true
+                            reachedWatermark = true
                             break
+                        }
+                        if (firstRunCutoffMs != null) {
+                            val recMs = parseIsoMillis(rec.updatedAt) ?: parseIsoMillis(rec.createdAt)
+                            if (recMs != null && recMs < firstRunCutoffMs) {
+                                skippedOldByTime++
+                                reachedWatermark = true
+                                break
+                            }
                         }
                         collectedRecords += rec
                     }
@@ -416,14 +447,15 @@ object VaultShareIncrementalSync {
 
                 serverUpdatesChecked = collectedRecords.size
                 val hasNewIds = info.newIds.isNotEmpty()
-                serverUpdatesAvailable = collectedRecords.isNotEmpty() || hasNewIds || (feedCallSucceeded && lastCursor != null)
+                serverUpdatesAvailable = collectedRecords.isNotEmpty() || hasNewIds ||
+                    (feedCallSucceeded && (lastCursor != null || skippedOldByTime > 0))
 
                 for (rec in collectedRecords) {
                     parseUpdateFileIds(rec.fileIds).forEach(changedNodeIds::add)
                 }
 
-                // Extract unique normalized candidate paths from update records (handling both full
-                // path and parent-path + leaf folderName variants returned by PikPak).
+                // Extract unique normalized candidate paths from update records (handling full path,
+                // parent-path + leaf folderName, ID paths, JSON arrays, and '>' / '/' separators).
                 val uniquePathVariants = LinkedHashSet<Pair<List<String>, List<String>?>>()
                 for (rec in collectedRecords) {
                     val base = normalizeUpdateFolderPath(rec.folderPath, rec.folderName)
@@ -436,11 +468,32 @@ object VaultShareIncrementalSync {
                     uniquePathVariants += (withLeaf ?: base) to (if (withLeaf != null) base else null)
                 }
 
-                // Resolve each changed path down from share root using cached prefix listings.
+                // Pre-index both root folders AND (when singleRootFolder != null) its immediate children
+                // by name AND by remote ID so owner-prefixed / ID-based / root-omitted paths all resolve!
+                val rootChildrenForMatch = rootEntries.filter { it.isFolder }
+                val rootFolderKeys = HashSet<String>().apply {
+                    for (f in rootChildrenForMatch) {
+                        add(f.name)
+                        add(f.id)
+                    }
+                }
+                val singleRootChildren = if (singleRootFolder != null && (uniquePathVariants.isNotEmpty() || hasNewIds)) {
+                    listRemoteFolderAllPages(singleRootFolder.id)
+                } else {
+                    emptyList()
+                }
+                val singleRootChildFolderKeys = HashSet<String>().apply {
+                    for (f in singleRootChildren) {
+                        if (f.isFolder) {
+                            add(f.name)
+                            add(f.id)
+                        }
+                    }
+                }
+
                 var resolvedPathCount = 0
                 var unresolvedPathCount = 0
-                val rootChildrenForMatch = rootEntries.filter { it.isFolder }
-                val rootFolderNames = rootChildrenForMatch.mapTo(HashSet()) { it.name }
+                var partialLeafFallbackCount = 0
 
                 suspend fun resolveAndEnqueuePath(segments: List<String>): Boolean {
                     if (segments.isEmpty()) {
@@ -457,43 +510,63 @@ object VaultShareIncrementalSync {
                         return true
                     }
 
-                    // Try aligning path segments against share root (handles owner-prefixed paths,
-                    // root-included paths, and root-omitted paths).
                     val candidateStarts = ArrayList<Pair<String, Pair<List<String>, List<String>>>>()
                     // 1) Direct from share root ("")
                     candidateStarts += "" to (emptyList<String>() to segments)
-                    // 2) Suffix starting from any segment matching a top-level root folder name
+                    // 2) Suffix starting from any segment matching a share-root folder name or ID
                     for (i in 1 until segments.size) {
-                        if (segments[i] in rootFolderNames) {
+                        if (segments[i] in rootFolderKeys) {
                             candidateStarts += "" to (emptyList<String>() to segments.subList(i, segments.size))
                         }
                     }
-                    // 3) Inside singleRootFolder if share has a single top-level root folder
+                    // 3) Inside singleRootFolder (direct, stripped root, or suffix matching any of its child folders!)
                     if (singleRootFolder != null) {
                         val baseRel = if (stripSingleRoot) emptyList() else listOf(singleRootFolder.name)
-                        val trimmed = if (segments.firstOrNull() == singleRootFolder.name) segments.drop(1) else segments
+                        val trimmed = if (segments.firstOrNull() == singleRootFolder.name || segments.firstOrNull() == singleRootFolder.id) {
+                            segments.drop(1)
+                        } else {
+                            segments
+                        }
                         candidateStarts += singleRootFolder.id to (baseRel to trimmed)
+                        for (i in 1 until segments.size) {
+                            if (segments[i] in singleRootChildFolderKeys) {
+                                candidateStarts += singleRootFolder.id to (baseRel to segments.subList(i, segments.size))
+                            }
+                        }
                     }
 
                     for ((startRemoteId, relAndRemaining) in candidateStarts) {
                         val (startRel, remaining) = relAndRemaining
                         var curRemoteId = startRemoteId
                         val curRel = ArrayList(startRel)
-                        var matched = true
-                        for (seg in remaining) {
+                        var matchedSteps = 0
+                        var fullMatch = true
+                        for (idx in remaining.indices) {
+                            val seg = remaining[idx]
                             val children = listRemoteFolderAllPages(curRemoteId)
-                            val nextFolder = children.firstOrNull { it.isFolder && it.name == seg }
-                            if (nextFolder == null) {
-                                matched = false
+                            val nextFolder = children.firstOrNull {
+                                it.isFolder && (it.name == seg || it.id == seg)
+                            }
+                            if (nextFolder != null) {
+                                curRemoteId = nextFolder.id
+                                if (!(stripSingleRoot && startRemoteId == "" && curRel.isEmpty() && nextFolder.id == singleRootFolder?.id)) {
+                                    curRel += nextFolder.name
+                                }
+                                matchedSteps++
+                            } else {
+                                // If the LAST segment is a FILE inside curRemoteId (or a moved/deleted leaf
+                                // after matching >= 1 real folder), scan curRemoteId instead of dropping the path!
+                                val isLast = idx == remaining.lastIndex
+                                val matchesFileInCur = isLast && children.any { !it.isFolder && (it.name == seg || it.id == seg) }
+                                if (matchesFileInCur || (isLast && matchedSteps > 0)) {
+                                    partialLeafFallbackCount++
+                                    break
+                                }
+                                fullMatch = false
                                 break
                             }
-                            curRemoteId = nextFolder.id
-                            // Maintain exact local relative path aligned with stripSingleRoot.
-                            if (!(stripSingleRoot && startRemoteId == "" && curRel.isEmpty() && nextFolder.id == singleRootFolder?.id)) {
-                                curRel += nextFolder.name
-                            }
                         }
-                        if (matched) {
+                        if (fullMatch && (matchedSteps > 0 || remaining.isEmpty())) {
                             if (visitedRemoteFolders.add(curRemoteId)) {
                                 queue.addLast(
                                     RemoteFolderTask(
@@ -520,46 +593,83 @@ object VaultShareIncrementalSync {
                     }
                 }
 
-                // Also seed any top-level folders marked in ShareInfo.newIds.
+                // Also seed any folders/files marked in ShareInfo.newIds (check BOTH root and singleRootFolder!).
                 if (hasNewIds) {
-                    val baseEntries = listRemoteFolderAllPages(effectiveBaseRemoteId)
-                    for (stat in baseEntries) {
-                        if (stat.isFolder && stat.id in info.newIds) {
-                            if (visitedRemoteFolders.add(stat.id)) {
-                                queue.addLast(
-                                    RemoteFolderTask(
-                                        remoteFolderId = stat.id,
-                                        relativePath = listOf(stat.name),
-                                        displayName = stat.name,
-                                        pruneUnchangedSubfolders = true,
-                                    ),
-                                )
-                            }
-                        } else if (!stat.isFolder && stat.id in info.newIds) {
-                            if (visitedRemoteFolders.add(effectiveBaseRemoteId)) {
-                                queue.addLast(
-                                    RemoteFolderTask(
-                                        remoteFolderId = effectiveBaseRemoteId,
-                                        relativePath = emptyList(),
-                                        displayName = shareTitle,
-                                        pruneUnchangedSubfolders = true,
-                                    ),
-                                )
+                    suspend fun seedNewIdsIn(parentRemoteId: String, parentRel: List<String>) {
+                        val entries = listRemoteFolderAllPages(parentRemoteId)
+                        for (stat in entries) {
+                            if (stat.id !in info.newIds) continue
+                            if (stat.isFolder) {
+                                val nextRel = if (stripSingleRoot && parentRemoteId == "" && stat.id == singleRootFolder?.id) {
+                                    emptyList()
+                                } else {
+                                    parentRel + stat.name
+                                }
+                                if (visitedRemoteFolders.add(stat.id)) {
+                                    queue.addLast(
+                                        RemoteFolderTask(
+                                            remoteFolderId = stat.id,
+                                            relativePath = nextRel,
+                                            displayName = stat.name,
+                                            pruneUnchangedSubfolders = true,
+                                        ),
+                                    )
+                                }
+                            } else {
+                                if (visitedRemoteFolders.add(parentRemoteId)) {
+                                    queue.addLast(
+                                        RemoteFolderTask(
+                                            remoteFolderId = parentRemoteId,
+                                            relativePath = parentRel,
+                                            displayName = parentRel.lastOrNull() ?: shareTitle,
+                                            pruneUnchangedSubfolders = true,
+                                        ),
+                                    )
+                                }
                             }
                         }
                     }
+                    seedNewIdsIn("", emptyList())
+                    if (singleRootFolder != null) {
+                        val srRel = if (stripSingleRoot) emptyList() else listOf(singleRootFolder.name)
+                        seedNewIdsIn(singleRootFolder.id, srRel)
+                    }
                 }
 
+                // Privacy-safe structural diagnostic sample (never logs raw names or paths).
+                val sampleDiag = collectedRecords.firstOrNull()?.let { rec ->
+                    val segs = normalizeUpdateFolderPath(rec.folderPath, rec.folderName)
+                    val firstSeg = segs.firstOrNull().orEmpty()
+                    val lastSeg = segs.lastOrNull().orEmpty()
+                    val fids = parseUpdateFileIds(rec.fileIds)
+                    "recType=${rec.recordType},fpLen=${rec.folderPath.length},fnLen=${rec.folderName.length}," +
+                        "hasSlash=${'/' in rec.folderPath},hasGt=${'>' in rec.folderPath},hasJson=${'[' in rec.folderPath}," +
+                        "segs=${segs.size},firstIdLike=${looksLikePikPakId(firstSeg)},lastIdLike=${looksLikePikPakId(lastSeg)}," +
+                        "fids=${fids.size},fid0IdLike=${looksLikePikPakId(fids.firstOrNull().orEmpty())}," +
+                        "hasUpdatedAt=${rec.updatedAt.isNotBlank()}"
+                } ?: "none"
+
+                fastPathUnresolvedCount = unresolvedPathCount
                 PikoLog.i(
                     TAG,
-                    "Fast-update plan: share=${maskShareId(cleanShareId)}, records=$serverUpdatesChecked, " +
-                        "uniquePaths=${uniquePathVariants.size}, resolvedPaths=$resolvedPathCount, unresolvedPaths=$unresolvedPathCount, " +
-                        "newIds=${info.newIds.size}, seededFolders=${queue.size}, cursor=$lastCursor, maxAutoId=$highestUpdateAutoId",
+                    "Fast-update plan: share=${maskShareId(cleanShareId)}, records=$serverUpdatesChecked, skippedOldByTime=$skippedOldByTime, " +
+                        "uniquePaths=${uniquePathVariants.size}, resolvedPaths=$resolvedPathCount (partialLeaf=$partialLeafFallbackCount), " +
+                        "unresolvedPaths=$unresolvedPathCount, newIds=${info.newIds.size}, seededFolders=${queue.size}, " +
+                        "cursor=$lastCursor, maxAutoId=$highestUpdateAutoId, sample=[$sampleDiag]",
                 )
+
+                // Only advance cursor if we genuinely synced (either caught up with 0 new records, or resolved >=1 folder!).
+                allowSaveCursor = highestUpdateAutoId > 0L &&
+                    (queue.isNotEmpty() || (collectedRecords.isEmpty() && (lastCursor != null || skippedOldByTime > 0)))
+
+                if (collectedRecords.isNotEmpty() && queue.isEmpty()) {
+                    // Server returned update records, but NONE resolved -> mark fast feed unresolved so UI never lies!
+                    serverUpdatesAvailable = false
+                }
 
                 val shouldFallback = when {
                     queue.isNotEmpty() -> false
-                    feedCallSucceeded && lastCursor != null && collectedRecords.isEmpty() && !hasNewIds -> false // genuinely caught up!
+                    feedCallSucceeded && collectedRecords.isEmpty() && !hasNewIds && (lastCursor != null || skippedOldByTime > 0) -> false
                     else -> fallbackToFullScanIfNoFeed
                 }
                 if (shouldFallback) {
@@ -787,7 +897,7 @@ object VaultShareIncrementalSync {
                 touchedFolders += writtenTouched
             }
 
-            if (highestUpdateAutoId > 0L && !hasSubfolderScope) {
+            if (allowSaveCursor && highestUpdateAutoId > 0L && !hasSubfolderScope) {
                 ledger.saveShareSyncCursor(cleanShareId, targetFolderId, highestUpdateAutoId)
             }
 
@@ -807,6 +917,7 @@ object VaultShareIncrementalSync {
                 usedMode = usedMode,
                 serverUpdatesChecked = serverUpdatesChecked,
                 serverUpdatesAvailable = serverUpdatesAvailable,
+                fastPathUnresolvedCount = fastPathUnresolvedCount,
                 followedNow = followedNow,
                 foldersScanned = foldersScanned,
                 filesScanned = filesScanned,
@@ -820,15 +931,37 @@ object VaultShareIncrementalSync {
     }
 
     internal fun normalizeUpdateFolderPath(folderPath: String, folderName: String): List<String> {
-        val rawPath = folderPath.trim().replace('\\', '/')
-        val segs = rawPath.split('/').map { it.trim() }.filter { it.isNotEmpty() }.toMutableList()
+        val rawPath = folderPath.trim()
+        val segs: MutableList<String> = when {
+            rawPath.startsWith("[") && rawPath.endsWith("]") -> {
+                rawPath.removePrefix("[").removeSuffix("]")
+                    .split(',')
+                    .map { it.trim().trim('"', '\'') }
+                    .filter { it.isNotEmpty() }
+                    .toMutableList()
+            }
+            '>' in rawPath && '/' !in rawPath -> {
+                rawPath.split('>').map { it.trim() }.filter { it.isNotEmpty() }.toMutableList()
+            }
+            else -> {
+                rawPath.replace('\\', '/').split('/').map { it.trim() }.filter { it.isNotEmpty() }.toMutableList()
+            }
+        }
         val cleanName = folderName.trim()
-        if (cleanName.isNotEmpty() && segs.lastOrNull() != cleanName) {
-            // PikPak sometimes sets folderPath to the parent path and folderName to the leaf folder.
-            if (segs.isEmpty()) segs += cleanName
+        if (cleanName.isNotEmpty() && segs.isEmpty()) {
+            segs += cleanName
         }
         return segs
     }
+
+    private fun parseIsoMillis(raw: String): Long? {
+        val s = raw.trim()
+        if (s.isEmpty()) return null
+        return runCatching { Instant.parse(s).toEpochMilliseconds() }.getOrNull()
+    }
+
+    private fun looksLikePikPakId(seg: String): Boolean =
+        seg.length in 16..40 && seg.all { it in 'A'..'Z' || it in 'a'..'z' || it in '0'..'9' || it == '_' || it == '-' }
 
     internal fun parseUpdateFileIds(raw: String): List<String> {
         val trimmed = raw.trim()
