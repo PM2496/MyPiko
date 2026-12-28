@@ -276,9 +276,9 @@ class AccountVaultLedgerSmokeTest {
                 assertEquals("vdir:folderG", x.parentFolderId, "Concurrent move on B must apply alongside rename on A")
                 assertTrue(rep.hasVirtualFolder("vdir:folderF") && rep.hasVirtualFolder("vdir:folderG"), "Reciprocal moves must remain acyclic and reachable")
             }
-            val expectedTree = ledgerR1.projection.value.activeById.mapValues { (_, n) -> Triple(n.name, n.parentFolderId, n.isFolder) }
+            val expectedTree = ledgerR1.activeNodesSnapshot().mapValues { (_, n) -> Triple(n.name, n.parentFolderId, n.isFolder) }
             for (rep in allReplicas) {
-                val actualTree = rep.projection.value.activeById.mapValues { (_, n) -> Triple(n.name, n.parentFolderId, n.isFolder) }
+                val actualTree = rep.activeNodesSnapshot().mapValues { (_, n) -> Triple(n.name, n.parentFolderId, n.isFolder) }
                 assertEquals(expectedTree, actualTree, "All 4 replicas must converge to the exact same tree regardless of delivery order")
             }
 

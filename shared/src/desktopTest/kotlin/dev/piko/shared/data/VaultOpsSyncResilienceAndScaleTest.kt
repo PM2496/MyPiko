@@ -1,0 +1,702 @@
+package dev.piko.shared.data
+
+import dev.piko.shared.smoke.FakePikPakServer
+import dev.piko.shared.smoke.MemoryPreferences
+import dev.piko.shared.smoke.smoke
+import dev.piko.shared.sync.VaultOpsSync
+import dev.piko.shared.sync.VaultOpsSyncOutcome
+import dev.piko.shared.work.PikoDurableStore
+import io.github.nihildigit.pikpak.InMemorySessionStore
+import io.github.nihildigit.pikpak.PikPakClient
+import io.github.nihildigit.pikpak.PikPakHash
+import io.github.nihildigit.pikpak.RateLimiter
+import io.github.nihildigit.pikpak.RetryPolicy
+import io.ktor.client.HttpClient
+import java.nio.file.Files
+import java.util.Collections
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
+import kotlin.time.TimeSource
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.io.Buffer
+import kotlinx.serialization.builtins.ListSerializer
+
+class VaultOpsSyncResilienceAndScaleTest {
+
+    private fun makeClient(http: HttpClient, account: String = "scale@piko.dev") = PikPakClient(
+        account = account,
+        password = "pw",
+        sessionStore = InMemorySessionStore(),
+        httpClient = http,
+        rateLimiter = RateLimiter(capacity = 100_000, refillPerSecond = 100_000.0),
+        retryPolicy = RetryPolicy.None,
+    )
+
+    private fun legacyComputeSnapshotDigest(
+        logicalClock: Long,
+        actorId: String,
+        coveredBatchIds: List<String>,
+        leafBatchIds: List<String>,
+        nodes: List<VaultCheckpointNode>,
+    ): String {
+        val sortedNodes = nodes.sortedBy { it.nodeId }
+        val canonical = buildString {
+            append(logicalClock).append('|').append(actorId).append('|')
+            append(coveredBatchIds.sorted().joinToString(",")).append('|')
+            append(leafBatchIds.sorted().joinToString(",")).append('|')
+            append(AccountVaultLedger.json.encodeToString(ListSerializer(VaultCheckpointNode.serializer()), sortedNodes))
+        }
+        val bytes = canonical.encodeToByteArray()
+        return PikPakHash.fromSource(Buffer().apply { write(bytes) }, bytes.size.toLong()).lowercase()
+    }
+
+    private fun makeBatch(
+        actorId: String,
+        actorSeq: Long,
+        logicalClock: Long,
+        parents: List<String>,
+        ops: List<VaultOp>,
+        createdAt: Long = logicalClock,
+    ): VaultOpBatch {
+        val digest = AccountVaultLedger.computeBatchDigest(actorId, actorSeq, logicalClock, parents, ops)
+        val batchId = "$actorId-$actorSeq-${digest.take(12)}"
+        return VaultOpBatch(
+            schema = 1,
+            batchId = batchId,
+            actorId = actorId,
+            actorSeq = actorSeq,
+            logicalClock = logicalClock,
+            createdAt = createdAt,
+            parents = parents,
+            ops = ops,
+            digest = digest,
+        )
+    }
+
+    private fun makeSnapshot(
+        logicalClock: Long,
+        actorId: String,
+        coveredBatchIds: List<String>,
+        leafBatchIds: List<String>,
+        nodes: List<VaultCheckpointNode>,
+        createdAt: Long = logicalClock,
+    ): VaultCheckpointSnapshot {
+        val digest = AccountVaultLedger.computeSnapshotDigest(logicalClock, actorId, coveredBatchIds, leafBatchIds, nodes)
+        return VaultCheckpointSnapshot(
+            schema = 1,
+            logicalClock = logicalClock,
+            actorId = actorId,
+            createdAt = createdAt,
+            coveredBatchIds = coveredBatchIds,
+            leafBatchIds = leafBatchIds,
+            nodes = nodes,
+            digest = digest,
+        )
+    }
+
+    private fun snapshotFileNameOf(snapshot: VaultCheckpointSnapshot): String {
+        val paddedClock = snapshot.logicalClock.toString().padStart(16, '0')
+        return "${VaultOpsSync.SNAPSHOT_PREFIX}$paddedClock-${snapshot.actorId}-${snapshot.digest.take(12)}${VaultOpsSync.FILE_SUFFIX}"
+    }
+
+    @Test
+    fun `streaming snapshot parser and digest match v1_8_0 byte-for-byte including edge characters`() = smoke { _ ->
+        val workDir = Files.createTempDirectory("piko-snap-compat").toFile()
+        try {
+            val acct = "compat@piko.dev"
+            val store = PikoDurableStore(DesktopPikoTreeDatabaseFactory(workDir)).also { it.enterAccount(acct) }
+            val ledger = AccountVaultLedger(store)
+
+            val cases = listOf(
+                emptyList(),
+                listOf(
+                    VaultCheckpointNode(
+                        nodeId = "n001",
+                        isFolder = true,
+                        parentFolderId = "real_root",
+                        name = "中文 \"引号\" {花括号} [方括号] \\反斜杠\\ 🎬",
+                        createdAt = 100L,
+                        updatedAt = 100L,
+                        updatedClock = 10L,
+                        updatedActor = "actorA",
+                    ),
+                ),
+                listOf(
+                    VaultCheckpointNode(
+                        nodeId = "z_file",
+                        isFolder = false,
+                        parentFolderId = "vdir:a_dir",
+                        name = "Episode [01] \"Special\" {4K}.mp4",
+                        size = 4_294_967_296L,
+                        gcid = "AABBCCDD00112233445566778899AABBCCDDEEFF",
+                        source = "magnet:?xt=urn:btih:0123456789abcdef",
+                        meta = VaultMediaMeta(cid = "CID123", duration = "1420.5", width = "3840", height = "2160", mimeType = "video/mp4"),
+                        createdAt = 200L,
+                        updatedAt = 250L,
+                        updatedClock = 20L,
+                        updatedActor = "actorB",
+                    ),
+                    VaultCheckpointNode(
+                        nodeId = "a_dir",
+                        isFolder = true,
+                        parentFolderId = "",
+                        name = "Root Virtual Dir",
+                        createdAt = 150L,
+                        updatedAt = 150L,
+                        updatedClock = 15L,
+                        updatedActor = "actorA",
+                    ),
+                    VaultCheckpointNode(
+                        nodeId = "m_deleted",
+                        isFolder = false,
+                        parentFolderId = "vdir:a_dir",
+                        name = "Deleted.mkv",
+                        size = 1234L,
+                        gcid = "DEAD0000",
+                        createdAt = 180L,
+                        updatedAt = 190L,
+                        updatedClock = 18L,
+                        updatedActor = "actorA",
+                        deletedAt = 300L,
+                        deletedClock = 30L,
+                        deletedActor = "actorB",
+                    ),
+                ),
+            )
+
+            for ((idx, nodes) in cases.withIndex()) {
+                val covered = listOf("b-$idx-2", "b-$idx-1")
+                val leaves = listOf("b-$idx-2")
+                val expectedLegacy = legacyComputeSnapshotDigest(1000L + idx, "actorA", covered, leaves, nodes)
+                val actualStreaming = AccountVaultLedger.computeSnapshotDigest(1000L + idx, "actorA", covered, leaves, nodes)
+                assertEquals(expectedLegacy, actualStreaming, "Streaming digest must match legacy v1.8.0 digest for case #$idx")
+
+                val snap = VaultCheckpointSnapshot(
+                    schema = 1,
+                    logicalClock = 1000L + idx,
+                    actorId = "actorA",
+                    createdAt = 2000L + idx,
+                    coveredBatchIds = covered,
+                    leafBatchIds = leaves,
+                    nodes = nodes,
+                    digest = expectedLegacy,
+                )
+                val rawBytes = AccountVaultLedger.encodeSnapshot(snap).encodeToByteArray()
+                val applyStats = ledger.applyCheckpointSnapshotBytes(acct, rawBytes, remoteFileName = snapshotFileNameOf(snap)).getOrThrow()
+                assertTrue(applyStats.applied)
+                assertEquals(nodes.size, applyStats.nodeCount)
+                assertTrue(
+                    ledger.isRemoteSnapshotApplied(acct, snapshotFileNameOf(snap), snap.logicalClock, snap.actorId, snap.digest.take(12)),
+                )
+            }
+
+            // Verify active vs tombstoned nodes from final case
+            assertTrue(ledger.hasVirtualFolder("vdir:a_dir"))
+            assertTrue(ledger.hasEntry("z_file"))
+            assertFalse(ledger.hasEntry("m_deleted"))
+            assertEquals(1 to 4_294_967_296L, ledger.subtreeUsageOf("vdir:a_dir"))
+            assertEquals("AABBCCDD00112233445566778899AABBCCDDEEFF", ledger.coverOf("vdir:a_dir"))
+
+            store.close()
+        } finally {
+            workDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `legacy vault_checkpoint table migrates cleanly to split tables and folder stats on reopen`() = smoke { _ ->
+        val workDir = Files.createTempDirectory("piko-legacy-mig").toFile()
+        try {
+            val acct = "legacy@piko.dev"
+            val factory = DesktopPikoTreeDatabaseFactory(workDir)
+            val snapNodes = listOf(
+                VaultCheckpointNode("f1", true, "anchor1", "LegacyFolder", createdAt = 10L, updatedAt = 10L, updatedClock = 10L, updatedActor = "desk"),
+                VaultCheckpointNode("e1", false, "vdir:f1", "movie.mp4", size = 9000L, gcid = "GCID_MOVIE", createdAt = 11L, updatedAt = 11L, updatedClock = 10L, updatedActor = "desk"),
+            )
+            val snap = makeSnapshot(500L, "desk", listOf("desk-1-aaaa"), listOf("desk-1-aaaa"), snapNodes)
+            val snapJson = AccountVaultLedger.encodeSnapshot(snap)
+
+            // Seed a legacy-format DB directly before opening AccountVaultLedger.
+            val rawDb = factory.open(acct)
+            rawDb.transaction {
+                rawDb.execute("CREATE TABLE IF NOT EXISTS vault_checkpoint (id INTEGER PRIMARY KEY CHECK (id = 1), snapshot_json TEXT NOT NULL)")
+                rawDb.execute("INSERT OR REPLACE INTO vault_checkpoint(id, snapshot_json) VALUES (1, ?)", listOf(snapJson))
+                rawDb.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS vault_nodes (
+                        node_id TEXT PRIMARY KEY, kind TEXT NOT NULL, parent_ref TEXT NOT NULL, name TEXT NOT NULL,
+                        size INTEGER NOT NULL DEFAULT 0, gcid TEXT NOT NULL DEFAULT '', source TEXT, meta_json TEXT,
+                        restored_file_id TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+                        updated_clock INTEGER NOT NULL, updated_actor TEXT NOT NULL,
+                        deleted_at INTEGER, deleted_clock INTEGER, deleted_actor TEXT
+                    )
+                    """.trimIndent(),
+                )
+                rawDb.execute(
+                    "INSERT INTO vault_nodes VALUES ('f1','FOLDER','real:anchor1','LegacyFolder',0,'',NULL,NULL,NULL,10,10,10,'desk',NULL,NULL,NULL)",
+                )
+                rawDb.execute(
+                    "INSERT INTO vault_nodes VALUES ('e1','FILE','vdir:f1','movie.mp4',9000,'GCID_MOVIE',NULL,NULL,NULL,11,11,10,'desk',NULL,NULL,NULL)",
+                )
+            }
+            rawDb.close()
+
+            val store = PikoDurableStore(factory).also { it.enterAccount(acct) }
+            val ledger = AccountVaultLedger(store)
+            assertTrue(ledger.isReadyFor(acct))
+            assertTrue(ledger.hasVirtualFolder("vdir:f1"))
+            assertTrue(ledger.hasEntry("e1"))
+            assertEquals(1 to 9000L, ledger.subtreeUsageOf("vdir:f1"))
+            assertEquals(1 to 9000L, ledger.subtreeUsageOf("anchor1"))
+            assertEquals("GCID_MOVIE", ledger.coverOf("vdir:f1"))
+            assertTrue(ledger.isRemoteSnapshotApplied(acct, snapshotFileNameOf(snap), snap.logicalClock, snap.actorId, snap.digest.take(12)))
+
+            // Legacy monolithic row must be cleared after migration.
+            val legacyCount = store.databaseFor(acct)!!.query("SELECT COUNT(*) FROM vault_checkpoint").use { c ->
+                if (c.next()) c.long(0) ?: 0L else 0L
+            }
+            assertEquals(0L, legacyCount, "Legacy monolithic vault_checkpoint row should be pruned after split migration")
+            store.close()
+        } finally {
+            workDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `chunked sync survives mid-download interruption and resumes after restart without redownloading committed batches`() = smoke { scope ->
+        val workDir = Files.createTempDirectory("piko-chunk-resume").toFile()
+        try {
+            val acct = "resume@piko.dev"
+            val server = FakePikPakServer()
+            val anchor = server.addFolder("Library")
+            val pikoDir = server.addFolder(".piko")
+            val opsDir = server.addFolder(VaultOpsSync.SUBFOLDER_NAME, parentId = pikoDir.id)
+
+            // Seed baseline snapshot with 1 folder + 5 files covering batch #0
+            val baseNodes = buildList {
+                add(VaultCheckpointNode("baseDir", true, anchor.id, "BaseCollection", createdAt = 100L, updatedAt = 100L, updatedClock = 100L, updatedActor = "pc"))
+                for (i in 0 until 5) {
+                    add(VaultCheckpointNode("baseFile_$i", false, "vdir:baseDir", "base_$i.mp4", size = 1000L + i, gcid = "GCID_BASE_$i", createdAt = 101L + i, updatedAt = 101L + i, updatedClock = 100L, updatedActor = "pc"))
+                }
+            }
+            val baseSnap = makeSnapshot(100L, "pc", listOf("pc-0-base00000000"), listOf("pc-0-base00000000"), baseNodes)
+            val snapName = snapshotFileNameOf(baseSnap)
+            server.addFile(snapName, opsDir.id, content = AccountVaultLedger.encodeSnapshot(baseSnap).encodeToByteArray())
+
+            // Seed 120 sequential batches on cloud (1 folder + 4 files per batch = 600 new nodes)
+            val totalBatches = 120
+            var prevBatchId = "pc-0-base00000000"
+            val remoteFileIdToName = HashMap<String, String>()
+            for (seq in 1..totalBatches) {
+                val fId = "dir_$seq"
+                val ops = buildList<VaultOp> {
+                    add(VaultOp.UpsertFolder(fId, anchor.id, "Pack_${seq.toString().padStart(3, '0')}", createdAt = 1_000L + seq * 10L))
+                    for (j in 0 until 4) {
+                        add(
+                            VaultOp.UpsertFile(
+                                nodeId = "file_${seq}_$j",
+                                parentFolderId = "vdir:$fId",
+                                name = "clip_${seq}_$j.mp4",
+                                size = 2_000L + j,
+                                gcid = "GCID_${seq}_$j",
+                                createdAt = 1_000L + seq * 10L + j + 1,
+                            ),
+                        )
+                    }
+                }
+                val batch = makeBatch("pc", seq.toLong(), 1_000L + seq, listOf(prevBatchId), ops)
+                val fileName = "${VaultOpsSync.FILE_PREFIX}${batch.batchId}${VaultOpsSync.FILE_SUFFIX}"
+                val stat = server.addFile(fileName, opsDir.id, content = AccountVaultLedger.encodeBatch(batch).encodeToByteArray())
+                remoteFileIdToName[stat.id] = fileName
+                prevBatchId = batch.batchId
+            }
+
+            val snapshotReadCount = AtomicInteger(0)
+            val batchReadsRound1 = Collections.synchronizedList(ArrayList<String>())
+            val batchReadsRound2 = Collections.synchronizedList(ArrayList<String>())
+            val batchReadsRound3 = Collections.synchronizedList(ArrayList<String>())
+            val activePhase = AtomicInteger(1)
+            val abortOnBatchReads = AtomicInteger(75) // Simulate crash mid-way through chunk #5 (after 4 chunks = 64 batches committed)
+
+            fun openRepoAndSync(): Pair<PikoDriveRepository, VaultOpsSync> {
+                val http = server.httpClient()
+                val provider = server.provider(makeClient(http, acct))
+                val repo = object : PikoDriveRepository(
+                    provider,
+                    MemoryPreferences(),
+                    durableDatabaseFactory = DesktopPikoTreeDatabaseFactory(workDir),
+                ) {
+                    override suspend fun readBytes(fileId: String): Result<ByteArray> {
+                        val name = remoteFileIdToName[fileId]
+                        if (name == null) {
+                            snapshotReadCount.incrementAndGet()
+                        } else {
+                            when (activePhase.get()) {
+                                1 -> {
+                                    val count = batchReadsRound1.size + 1
+                                    if (count >= abortOnBatchReads.get()) {
+                                        throw CancellationException("Simulated process kill mid-download")
+                                    }
+                                    batchReadsRound1 += name
+                                }
+                                2 -> batchReadsRound2 += name
+                                else -> batchReadsRound3 += name
+                            }
+                        }
+                        return super.readBytes(fileId)
+                    }
+                }
+                val sync = VaultOpsSync(
+                    clients = provider,
+                    driveRepo = repo,
+                    scope = scope,
+                    enabled = MutableStateFlow(true),
+                    pushDelayMs = 50_000L,
+                    compactionThreshold = 10_000, // disable compaction for this resume test
+                    pullChunkMaxBatches = 16,
+                    pullChunkMaxBytes = 256L * 1024L,
+                )
+                return repo to sync
+            }
+
+            // Round 1: interrupted mid-download after chunk #4 (64 batches committed).
+            val (repo1, sync1) = openRepoAndSync()
+            var cancelled = false
+            try {
+                sync1.syncNow()
+            } catch (_: CancellationException) {
+                cancelled = true
+            }
+            assertTrue(cancelled, "Expected simulated process cancellation mid-download")
+            val diagAfterCrash = assertNotNull(repo1.vaultLedger!!.diagnosticsSnapshot(acct))
+            assertEquals(64, diagAfterCrash.totalBatches, "First 4 chunks (64 batches) must be durably committed before crash")
+            assertEquals(0, diagAfterCrash.unmaterializedBatches, "Causal ordering must materialize all 64 committed batches immediately")
+            assertEquals(6 + 64 * 5, diagAfterCrash.activeNodeCount)
+            assertEquals(1, snapshotReadCount.get())
+            repo1.durableStore?.close()
+
+            // Round 2: cold restart from SQLite, verify committed state survives and resume pulls ONLY remaining 56 batches!
+            activePhase.set(2)
+            val (repo2, sync2) = openRepoAndSync()
+            val ledger2 = repo2.vaultLedger!!
+            assertEquals(6 + 64 * 5, ledger2.projection.value.activeNodeCount, "Cold restart must retain all committed progress")
+            assertTrue(ledger2.hasVirtualFolder("vdir:dir_64"))
+            assertFalse(ledger2.hasVirtualFolder("vdir:dir_65"))
+
+            assertTrue(sync2.syncNow(), "Resumed sync must complete cleanly")
+            assertEquals(1, snapshotReadCount.get(), "Already-applied snapshot must NOT be re-downloaded on restart")
+            assertEquals(56, batchReadsRound2.size, "Must download ONLY the 56 remaining batches, never re-downloading committed 64")
+            assertTrue(batchReadsRound2.none { it in batchReadsRound1.take(64) }, "Zero overlap with already-committed batches")
+
+            val diagFinal = assertNotNull(ledger2.diagnosticsSnapshot(acct))
+            assertEquals(totalBatches, diagFinal.totalBatches)
+            assertEquals(0, diagFinal.unmaterializedBatches)
+            assertEquals(6 + totalBatches * 5, diagFinal.activeNodeCount)
+            assertEquals(1 + totalBatches, diagFinal.activeFolderCount)
+            assertTrue(ledger2.hasVirtualFolder("vdir:dir_120"))
+            assertTrue(ledger2.hasEntry("file_120_3"))
+
+            // Round 3: idempotent follow-up sync must perform ZERO snapshot or batch downloads.
+            activePhase.set(3)
+            assertTrue(sync2.syncNow())
+            assertEquals(1, snapshotReadCount.get())
+            assertEquals(0, batchReadsRound3.size, "Already-synced client must not re-download any batches")
+
+            repo2.durableStore?.close()
+        } finally {
+            workDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `network timeout, delayed parent batches, duplicate deliveries, and compaction guard behave cleanly`() = smoke { scope ->
+        val workDir = Files.createTempDirectory("piko-timeout-parent").toFile()
+        try {
+            val acct = "timeout@piko.dev"
+            val server = FakePikPakServer()
+            val anchor = server.addFolder("Docs")
+            val pikoDir = server.addFolder(".piko")
+            val opsDir = server.addFolder(VaultOpsSync.SUBFOLDER_NAME, parentId = pikoDir.id)
+
+            val b1 = makeBatch("pc", 1, 100L, emptyList(), listOf(VaultOp.UpsertFolder("fA", anchor.id, "FolderA", 100L)))
+            val b2 = makeBatch("pc", 2, 200L, listOf(b1.batchId), listOf(VaultOp.UpsertFile("e1", "vdir:fA", "a.mp4", 500L, "GCID_A", createdAt = 200L)))
+            val b3 = makeBatch("pc", 3, 300L, listOf(b2.batchId), listOf(VaultOp.RenameNode("e1", "a_renamed.mp4", 300L)))
+            val b4 = makeBatch("pc", 4, 400L, listOf(b3.batchId), listOf(VaultOp.UpsertFile("e2", "vdir:fA", "b.mp4", 700L, "GCID_B", createdAt = 400L)))
+
+            val idByBatch = HashMap<String, String>()
+            for (b in listOf(b1, b2, b3, b4)) {
+                val stat = server.addFile(
+                    "${VaultOpsSync.FILE_PREFIX}${b.batchId}${VaultOpsSync.FILE_SUFFIX}",
+                    opsDir.id,
+                    content = AccountVaultLedger.encodeBatch(b).encodeToByteArray(),
+                )
+                idByBatch[b.batchId] = stat.id
+            }
+
+            val failB2 = AtomicBoolean(true)
+            val downloadedFileIds = Collections.synchronizedList(ArrayList<String>())
+            val http = server.httpClient()
+            val provider = server.provider(makeClient(http, acct))
+            val repo = object : PikoDriveRepository(
+                provider,
+                MemoryPreferences(),
+                durableDatabaseFactory = DesktopPikoTreeDatabaseFactory(workDir),
+            ) {
+                override suspend fun readBytes(fileId: String): Result<ByteArray> {
+                    downloadedFileIds += fileId
+                    if (failB2.get() && fileId == idByBatch[b2.batchId]) {
+                        return Result.failure(RuntimeException("Simulated SocketTimeoutException"))
+                    }
+                    return super.readBytes(fileId)
+                }
+            }
+            val ledger = repo.vaultLedger!!
+            val sync = VaultOpsSync(
+                clients = provider,
+                driveRepo = repo,
+                scope = scope,
+                enabled = MutableStateFlow(true),
+                pushDelayMs = 50_000L,
+                compactionThreshold = 4,
+                pullChunkMaxBatches = 2,
+                maxCompactionNodes = 1, // Force memory safety guard to skip compaction first
+            )
+
+            // Round 1: b2 times out; b1 materializes, b3 & b4 are durably staged waiting for b2!
+            val outcome1 = sync.syncAccount(acct).getOrThrow()
+            assertEquals(VaultOpsSyncOutcome.PENDING_RETRY, outcome1)
+            assertTrue(ledger.hasVirtualFolder("vdir:fA"))
+            assertFalse(ledger.hasEntry("e1"))
+            assertFalse(ledger.hasEntry("e2"))
+            assertEquals(2, ledger.projection.value.unmaterializedCount, "b3 and b4 must be staged waiting for parent b2")
+
+            // Round 2: b2 succeeds -> ONLY b2 is downloaded; b3 & b4 promote automatically without re-downloading!
+            downloadedFileIds.clear()
+            failB2.set(false)
+            val outcome2 = sync.syncAccount(acct).getOrThrow()
+            assertEquals(VaultOpsSyncOutcome.COMPLETE, outcome2)
+            assertEquals(listOf(idByBatch[b2.batchId]), downloadedFileIds, "Round 2 must download ONLY missing parent b2")
+            assertEquals(0, ledger.projection.value.unmaterializedCount)
+            assertEquals("a_renamed.mp4", ledger.nodeOf("e1")?.name)
+            assertTrue(ledger.hasEntry("e2"))
+            assertEquals(2 to 1200L, ledger.subtreeUsageOf("vdir:fA"))
+
+            // Compaction was safely skipped because maxCompactionNodes=1 < 3 nodes
+            assertEquals(null, ledger.checkpointMeta(acct), "Compaction must be skipped when node count exceeds safe budget")
+
+            // Duplicate delivery of already-known batches must be a clean no-op
+            val dupStats = ledger.applyRemoteBatchesWithStats(acct, listOf("dup" to b2, "dup2" to b4)).getOrThrow()
+            assertEquals(0, dupStats.insertedCount)
+            assertEquals(0, dupStats.promotedCount)
+            assertEquals(3, ledger.projection.value.activeNodeCount)
+
+            // Now allow compaction (maxCompactionNodes=100) and verify snapshot is uploaded & NOT re-downloaded on next sync!
+            val syncWithCompaction = VaultOpsSync(
+                clients = provider,
+                driveRepo = repo,
+                scope = scope,
+                enabled = MutableStateFlow(true),
+                pushDelayMs = 50_000L,
+                compactionThreshold = 4,
+                maxCompactionNodes = 100,
+            )
+            assertEquals(VaultOpsSyncOutcome.COMPLETE, syncWithCompaction.syncAccount(acct).getOrThrow())
+            assertNotNull(ledger.checkpointMeta(acct), "Compaction must record local checkpoint metadata")
+
+            downloadedFileIds.clear()
+            assertEquals(VaultOpsSyncOutcome.COMPLETE, syncWithCompaction.syncAccount(acct).getOrThrow())
+            assertTrue(downloadedFileIds.isEmpty(), "Next sync after compaction must skip re-downloading our own snapshot")
+
+            repo.durableStore?.close()
+        } finally {
+            workDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `large-scale snapshot plus 1000 incremental batches (120k nodes) sync, browse, search, and cold-start within low heap`() = smoke { scope ->
+        val workDir = Files.createTempDirectory("piko-vault-120k").toFile()
+        try {
+            val acct = "scale120k@piko.dev"
+            val server = FakePikPakServer()
+            val anchor = server.addFolder("ArchiveRoot")
+            val pikoDir = server.addFolder(".piko")
+            val opsDir = server.addFolder(VaultOpsSync.SUBFOLDER_NAME, parentId = pikoDir.id)
+
+            // Build a 20,000-node verified snapshot (200 folders x 99 files + 200 folders = 20,000 nodes)
+            val snapFolderCount = 200
+            val snapFilesPerFolder = 99
+            val snapNodes = ArrayList<VaultCheckpointNode>(snapFolderCount * (1 + snapFilesPerFolder))
+            var expectedTotalBytes = 0L
+            for (f in 0 until snapFolderCount) {
+                val fId = "sf_$f"
+                snapNodes += VaultCheckpointNode(
+                    nodeId = fId,
+                    isFolder = true,
+                    parentFolderId = anchor.id,
+                    name = "SnapFolder_${f.toString().padStart(3, '0')}",
+                    createdAt = 1_000L + f,
+                    updatedAt = 1_000L + f,
+                    updatedClock = 100L,
+                    updatedActor = "desktop",
+                )
+                for (i in 0 until snapFilesPerFolder) {
+                    val sz = 10_000L + (f * 100 + i)
+                    expectedTotalBytes += sz
+                    snapNodes += VaultCheckpointNode(
+                        nodeId = "se_${f}_$i",
+                        isFolder = false,
+                        parentFolderId = "vdir:$fId",
+                        name = "snap_${f}_${i}.mp4",
+                        size = sz,
+                        gcid = "GCIDS${f}X$i",
+                        createdAt = 2_000L + f * 100L + i,
+                        updatedAt = 2_000L + f * 100L + i,
+                        updatedClock = 100L,
+                        updatedActor = "desktop",
+                    )
+                }
+            }
+            val snap = makeSnapshot(100L, "desktop", listOf("desktop-0-snap00000000"), listOf("desktop-0-snap00000000"), snapNodes)
+            val snapBytes = AccountVaultLedger.encodeSnapshot(snap).encodeToByteArray()
+            snapNodes.clear()
+            server.addFile(snapshotFileNameOf(snap), opsDir.id, content = snapBytes)
+
+            // Build 1,000 sequential incremental batches (each 1 folder + 99 files = 100,000 additional nodes -> 120,000 total!)
+            val incrementalBatches = 1_000
+            val filesPerBatch = 99
+            var parentId = "desktop-0-snap00000000"
+            for (b in 1..incrementalBatches) {
+                val fId = "bf_$b"
+                val ops = ArrayList<VaultOp>(1 + filesPerBatch)
+                ops += VaultOp.UpsertFolder(fId, anchor.id, "BatchFolder_${b.toString().padStart(4, '0')}", createdAt = 100_000L + b)
+                for (j in 0 until filesPerBatch) {
+                    val sz = 20_000L + j
+                    expectedTotalBytes += sz
+                    val name = if (b == incrementalBatches && j == filesPerBatch - 1) {
+                        "Needle_Final_Episode_9999.mp4"
+                    } else {
+                        "inc_${b}_$j.mp4"
+                    }
+                    ops += VaultOp.UpsertFile(
+                        nodeId = "be_${b}_$j",
+                        parentFolderId = "vdir:$fId",
+                        name = name,
+                        size = sz,
+                        gcid = "GCIDB${b}X$j",
+                        createdAt = 200_000L + b * 100L + j,
+                    )
+                }
+                val batch = makeBatch("desktop", b.toLong(), 1_000L + b, listOf(parentId), ops)
+                val fileName = "${VaultOpsSync.FILE_PREFIX}${batch.batchId}${VaultOpsSync.FILE_SUFFIX}"
+                server.addFile(fileName, opsDir.id, content = AccountVaultLedger.encodeBatch(batch).encodeToByteArray())
+                parentId = batch.batchId
+            }
+
+            val expectedFolders = snapFolderCount + incrementalBatches // 1,200
+            val expectedFiles = snapFolderCount * snapFilesPerFolder + incrementalBatches * filesPerBatch // 118,800
+            val expectedNodes = expectedFolders + expectedFiles // 120,000
+
+            // Stage 1 + 2: Cold sync from empty DB under bounded chunking (512 MiB / 256 MiB lowHeap JVM!)
+            val syncMark = TimeSource.Monotonic.markNow()
+            val http1 = server.httpClient()
+            val provider1 = server.provider(makeClient(http1, acct))
+            val repo1 = PikoDriveRepository(
+                provider1,
+                MemoryPreferences(),
+                durableDatabaseFactory = DesktopPikoTreeDatabaseFactory(workDir),
+            )
+            val sync1 = VaultOpsSync(
+                clients = provider1,
+                driveRepo = repo1,
+                scope = scope,
+                enabled = MutableStateFlow(true),
+                pushDelayMs = 50_000L,
+                compactionThreshold = 50_000, // keep batches intact to verify non-compacted steady-state too
+                pullChunkMaxBatches = 64,
+                pullChunkMaxBytes = 2L * 1024L * 1024L,
+            )
+            assertTrue(sync1.syncNow(), "120k-node sync must finish cleanly without OOM")
+            val syncElapsedMs = syncMark.elapsedNow().inWholeMilliseconds
+
+            val ledger1 = repo1.vaultLedger!!
+            assertEquals(expectedNodes, ledger1.projection.value.activeNodeCount)
+            assertEquals(expectedFolders, ledger1.projection.value.activeFolderCount)
+            assertEquals(expectedFiles to expectedTotalBytes, ledger1.subtreeUsageOf(anchor.id))
+            assertEquals(setOf(anchor.id), ledger1.projection.value.realFoldersWithVault)
+            assertTrue("vdir:bf_1000" in repo1.vaultedFolders.first { "vdir:bf_1000" in it })
+            assertTrue("vdir:bf_1000" in repo1.fullyVaultedFolders.first { "vdir:bf_1000" in it })
+            repo1.durableStore?.close()
+
+            // Stage 3: Cold restart over 120,000-node SQLite DB, browse, search, space query, and re-sync!
+            val coldMark = TimeSource.Monotonic.markNow()
+            val http2 = server.httpClient()
+            val provider2 = server.provider(makeClient(http2, acct))
+            val downloadCountAfterRestart = AtomicInteger(0)
+            val repo2 = object : PikoDriveRepository(
+                provider2,
+                MemoryPreferences(),
+                durableDatabaseFactory = DesktopPikoTreeDatabaseFactory(workDir),
+            ) {
+                override suspend fun readBytes(fileId: String): Result<ByteArray> {
+                    downloadCountAfterRestart.incrementAndGet()
+                    return super.readBytes(fileId)
+                }
+            }
+            val ledger2 = repo2.vaultLedger!!
+            val coldElapsedMs = coldMark.elapsedNow().inWholeMilliseconds
+
+            assertEquals(expectedNodes, ledger2.projection.value.activeNodeCount)
+            assertEquals(expectedFolders, ledger2.projection.value.activeFolderCount)
+            assertEquals(expectedFiles to expectedTotalBytes, ledger2.subtreeUsageOf(anchor.id))
+            assertEquals(filesPerBatch, ledger2.archivedEntriesIn("vdir:bf_1000").size)
+            assertEquals("GCIDB1000X0", ledger2.coverOf("vdir:bf_1000"))
+
+            // Streaming SQLite search across 120,000 nodes
+            val searchHits = ledger2.searchLocal(
+                query = "Needle_Final_Episode_9999",
+                parentId = "",
+                vaultStars = repo2.vaultStars,
+                coverUrlTransform = { it },
+                realFolderBreadcrumbs = { listOf("ArchiveRoot") },
+            )
+            assertEquals(1, searchHits.size)
+            assertEquals("Needle_Final_Episode_9999.mp4", searchHits.single().file.name)
+
+            // Space folder query on anchor & deep virtual folder
+            val spaceSnap = repo2.observeSpaceFolder("vdir:bf_1000", includeVaulted = true).first()
+            assertEquals(filesPerBatch.toLong(), spaceSnap.fileCount)
+
+            // Follow-up sync after cold start must download ZERO files!
+            val sync2 = VaultOpsSync(
+                clients = provider2,
+                driveRepo = repo2,
+                scope = scope,
+                enabled = MutableStateFlow(true),
+                pushDelayMs = 50_000L,
+                compactionThreshold = 50_000,
+            )
+            assertTrue(sync2.syncNow())
+            assertEquals(0, downloadCountAfterRestart.get(), "Cold-started synced client must download 0 remote files")
+
+            val rt = Runtime.getRuntime()
+            val usedMiB = (rt.totalMemory() - rt.freeMemory()) / (1024L * 1024L)
+            val maxMiB = rt.maxMemory() / (1024L * 1024L)
+            println(
+                "[VaultOpsScaleTest] 120k nodes (20k snap + 1000x100 batches): " +
+                    "syncMs=$syncElapsedMs, coldOpenMs=$coldElapsedMs, heap=${usedMiB}/${maxMiB}MiB",
+            )
+
+            repo2.durableStore?.close()
+        } finally {
+            workDir.deleteRecursively()
+        }
+    }
+}
