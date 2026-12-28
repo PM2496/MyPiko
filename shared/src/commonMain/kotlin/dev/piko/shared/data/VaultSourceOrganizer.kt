@@ -311,6 +311,8 @@ object VaultSourceOrganizer {
             val vId = VirtualVaultLocation.of(folder.nodeId)
             val sources = subtreeNormCounts[vId].orEmpty()
             val unsourced = subtreeUnsourcedCounts[vId] ?: 0
+            val ownKey = groupKeyByCanonicalName[folder.name]
+            val isCanonicalGroup = ownKey != null && existingDirectFolderByName[folder.name] == folder.nodeId
             when {
                 sources.isEmpty() -> {
                     // Empty duplicate shell of an existing group folder (e.g. created concurrently on
@@ -323,13 +325,22 @@ object VaultSourceOrganizer {
                         emptyDuplicateShellCount++
                     }
                 }
+                isCanonicalGroup -> {
+                    if (sources.size == 1 && unsourced == 0 && sources.keys.single() == ownKey) {
+                        // Already wrapped in the canonical target group folder — skip idempotently!
+                        alreadyOrganizedFolderCount++
+                    } else {
+                        // Canonical target group folder containing foreign sources (either mixed with
+                        // own source OR exclusively foreign sources): keep canonical folder in place
+                        // under parentFolderId, keep own-source files untouched, move ONLY foreign
+                        // items out, and NEVER move or delete this canonical folder itself!
+                        planMixedFolder(folder, emptyList(), keepOwnGroupKey = ownKey, protectFolder = true)
+                    }
+                }
                 sources.size == 1 && unsourced == 0 -> {
                     val key = sources.keys.single()
                     val groupName = groupNameByKey.getValue(key)
-                    if (folder.name == groupName && existingDirectFolderByName[groupName] == folder.nodeId) {
-                        // Already wrapped in the canonical target group folder — skip idempotently!
-                        alreadyOrganizedFolderCount++
-                    } else if (folder.name == groupName) {
+                    if (folder.name == groupName) {
                         // Non-empty duplicate with the exact same group name: merge its children into canonical folder.
                         planMixedFolder(folder, emptyList())
                     } else {
@@ -346,15 +357,7 @@ object VaultSourceOrganizer {
                     }
                 }
                 else -> {
-                    val ownKey = groupKeyByCanonicalName[folder.name]
-                    val isCanonicalGroup = ownKey != null && existingDirectFolderByName[folder.name] == folder.nodeId
-                    if (isCanonicalGroup) {
-                        // Canonical target group folder that got mixed with foreign sources:
-                        // keep its own source in place, move only foreign sources out, NEVER delete it!
-                        planMixedFolder(folder, emptyList(), keepOwnGroupKey = ownKey, protectFolder = true)
-                    } else {
-                        planMixedFolder(folder, listOf(folder.name))
-                    }
+                    planMixedFolder(folder, listOf(folder.name))
                 }
             }
         }
@@ -417,14 +420,19 @@ object VaultSourceOrganizer {
 
     /**
      * Executes [plan] by streaming minimal local [VaultOp] batches to [ledger], checking for plan
-     * staleness, tracking skipped moves, and pruning shell folders ONLY after atomically verifying
-     * they remain strictly empty under the ledger lock.
+     * staleness before every batch, tracking skipped moves, and (ONLY when [pruneEmptyShells] is
+     * explicitly enabled by the user) pruning shell folders after atomically verifying they remain
+     * strictly empty under the ledger lock.
+     *
+     * [pruneEmptyShells] defaults to `false` so routine grouping emits ZERO `VaultOp.DeleteNode`
+     * operations and can never recursively delete files added concurrently on an offline peer device.
      */
     suspend fun executeGroupBySource(
         ledger: AccountVaultLedger,
         account: String,
         plan: SourceGroupPlan,
         nowMs: Long = Clock.System.now().toEpochMilliseconds(),
+        pruneEmptyShells: Boolean = false,
         onBatchTouched: (Set<String>) -> Unit = {},
     ): Result<SourceGroupOutcome> = withContext(Dispatchers.Default) {
         runCatching {
@@ -446,6 +454,7 @@ object VaultSourceOrganizer {
             if (plan.planLedgerRevision >= 0L && currentProj.revision != plan.planLedgerRevision) {
                 throw IllegalStateException("Directory contents changed since grouping preview; please refresh preview and retry.")
             }
+            var expectedRevision = currentProj.revision
 
             val pendingOps = ArrayList<VaultOp>(MAX_OPS_PER_BATCH)
             // Cache of (parentVirtualOrRealFolderId, childFolderName) -> childVirtualFolderId
@@ -460,9 +469,13 @@ object VaultSourceOrganizer {
 
             suspend fun flushPendingOps() {
                 if (pendingOps.isEmpty()) return
+                if (plan.planLedgerRevision >= 0L && ledger.projection.value.revision != expectedRevision) {
+                    throw IllegalStateException("Directory contents changed while grouping; stopping safely. Please refresh preview to finish.")
+                }
                 val chunk = pendingOps.toList()
                 pendingOps.clear()
                 val report = ledger.applyLocalOpsWithReport(account, chunk, nowMs = timestamp++).getOrThrow()
+                expectedRevision = ledger.projection.value.revision
                 if (report.skippedMoveIds.isNotEmpty()) {
                     anySkippedMoves = true
                 }
@@ -530,9 +543,10 @@ object VaultSourceOrganizer {
             }
             flushPendingOps()
 
-            // Atomically prune mixed/duplicate shell folders ONLY if zero moves were skipped AND
-            // each candidate folder is verified to have 0 active children inside the ledger lock!
-            if (!anySkippedMoves && plan.mixedShellIdsToPrune.isNotEmpty()) {
+            // Atomically prune mixed/duplicate shell folders ONLY when explicitly opted in, zero
+            // moves were skipped, and each candidate folder is verified to have 0 active children
+            // inside the ledger write transaction!
+            if (pruneEmptyShells && !anySkippedMoves && plan.mixedShellIdsToPrune.isNotEmpty()) {
                 for (shellChunk in plan.mixedShellIdsToPrune.chunked(MAX_OPS_PER_BATCH)) {
                     val report = ledger.deleteVirtualFoldersIfStrictlyEmpty(
                         account = account,

@@ -1,5 +1,6 @@
 package dev.piko.ui.screens.drive
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -11,6 +12,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -51,12 +53,13 @@ internal fun GroupVaultBySourceDialog(
     val account = driveRepo.currentAccount
     val scope = rememberCoroutineScope()
 
-    var loading by remember(folderId) { mutableStateOf(true) }
-    var executing by remember(folderId) { mutableStateOf(false) }
-    var plan by remember(folderId) { mutableStateOf<VaultSourceOrganizer.SourceGroupPlan?>(null) }
-    var errorMessage by remember(folderId) { mutableStateOf<String?>(null) }
+    var loading by remember(folderId, account) { mutableStateOf(true) }
+    var executing by remember(folderId, account) { mutableStateOf(false) }
+    var plan by remember(folderId, account) { mutableStateOf<VaultSourceOrganizer.SourceGroupPlan?>(null) }
+    var pruneEmptyShells by remember(folderId, account) { mutableStateOf(false) }
+    var errorMessage by remember(folderId, account) { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(folderId, ledger) {
+    LaunchedEffect(folderId, account, ledger) {
         loading = true
         errorMessage = null
         plan = null
@@ -194,6 +197,32 @@ internal fun GroupVaultBySourceDialog(
                             )
                         }
 
+                        if (currentPlan.mixedShellIdsToPrune.isNotEmpty()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable(enabled = !executing) { pruneEmptyShells = !pruneEmptyShells },
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Checkbox(
+                                    checked = pruneEmptyShells,
+                                    enabled = !executing,
+                                    onCheckedChange = { pruneEmptyShells = it },
+                                )
+                                Text(
+                                    tr(
+                                        "同时清理已清空的空目录（共 ${currentPlan.mixedShellIdsToPrune.size} 个；请确保所有设备已同步完成再勾选）",
+                                        "Also delete ${currentPlan.mixedShellIdsToPrune.size} emptied folder shell(s) (enable only after all devices are synced)",
+                                        "空になったフォルダー ${currentPlan.mixedShellIdsToPrune.size} 件も削除する（全端末同期後のみ推奨）",
+                                        "비워진 빈 폴더 ${currentPlan.mixedShellIdsToPrune.size}개 함께 삭제 (모든 기기 동기화 완료 후 권장)",
+                                        "同時清理已清空的空目錄（共 ${currentPlan.mixedShellIdsToPrune.size} 個；請確保所有裝置已同步完成再勾選）",
+                                    ),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+
                         LazyColumn(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -246,7 +275,9 @@ internal fun GroupVaultBySourceDialog(
                 } else {
                     tr("开始分组", "Group now", "整理を実行", "정리 실행", "開始分組")
                 },
-                enabled = !loading && !executing && currentPlan?.canExecute == true && ledger != null && account != null,
+                enabled = !loading && !executing && currentPlan != null &&
+                    (currentPlan.moves.isNotEmpty() || (pruneEmptyShells && currentPlan.mixedShellIdsToPrune.isNotEmpty())) &&
+                    ledger != null && account != null,
                 onClick = {
                     val targetPlan = currentPlan ?: return@PikoDialogConfirm
                     val targetLedger = ledger ?: return@PikoDialogConfirm
@@ -260,6 +291,7 @@ internal fun GroupVaultBySourceDialog(
                                 ledger = targetLedger,
                                 account = targetAccount,
                                 plan = targetPlan,
+                                pruneEmptyShells = pruneEmptyShells,
                                 onBatchTouched = { committedTouched += it },
                             )
                                 .onSuccess { outcome ->

@@ -358,12 +358,17 @@ class VaultOpsSync(
                         }
                         val decoded = AccountVaultLedger.decodeBatch(bytes.decodeToString())
                         if (decoded == null) {
+                            hadPullGap = true
                             PikoLog.w(TAG, "Ignoring malformed vault-op batch (size=${bytes.size})")
                             continue
                         }
                         val expectedBatchId = batchIdFromFileName(remoteFile.name)
                         if (decoded.batchId != expectedBatchId) {
-                            PikoLog.w(TAG, "Ignoring vault-op batch with filename/payload batchId mismatch (size=${bytes.size})")
+                            val innerAlreadyKnown = decoded.batchId in knownIds
+                            if (!innerAlreadyKnown) {
+                                hadPullGap = true
+                            }
+                            PikoLog.w(TAG, "Ignoring vault-op batch with filename/payload batchId mismatch (known=$innerAlreadyKnown, size=${bytes.size})")
                             continue
                         }
                         totalDecoded++
@@ -375,6 +380,9 @@ class VaultOpsSync(
                         requireBoundClient(boundClient)
                         val commitMark = TimeSource.Monotonic.markNow()
                         val stats = ledger.applyRemoteBatchesWithStats(account, chunk).getOrThrow()
+                        if (stats.skippedDigestCount > 0) {
+                            hadPullGap = true
+                        }
                         val committedCount = chunk.size
                         chunk.clear()
                         totalChunksCommitted++
@@ -432,14 +440,23 @@ class VaultOpsSync(
             } ?: return VaultOpsSyncOutcome.PENDING_RETRY
 
             // Stream unsynced outbox in memory-bounded pages so large offline backlogs never OOM.
+            val processedInCycle = HashSet<String>()
             while (true) {
                 requireBoundClient(boundClient)
                 val page = ledger.listUnsyncedBatchesBounded(account, maxBatches = 32, maxJsonBytes = pullChunkMaxBytes)
                 if (page.isEmpty()) break
+                // Zero-progress guard: if SQLite returned any batch already processed in this cycle,
+                // abort cleanly instead of looping infinitely!
+                if (page.any { it.batch.batchId in processedInCycle }) {
+                    PikoLog.w(TAG, "VaultOpsSync[#$round] stopping outbox loop: repeated batch detected (possible DB write failure)")
+                    hadPullGap = true
+                    break
+                }
                 val syncedInPage = ArrayList<Pair<String, String>>(page.size)
                 try {
                     for (stored in page) {
                         requireBoundClient(boundClient)
+                        processedInCycle += stored.batch.batchId
                         val existingRemote = remoteByBatchId[stored.batch.batchId]
                         if (existingRemote != null && verifyMatchingRemoteBatch(boundClient, existingRemote.id, stored.batch)) {
                             syncedInPage += stored.batch.batchId to existingRemote.id
@@ -477,9 +494,13 @@ class VaultOpsSync(
                     }
                 } finally {
                     if (syncedInPage.isNotEmpty()) {
-                        ledger.markBatchesSynced(account, syncedInPage)
+                        val marked = ledger.markBatchesSynced(account, syncedInPage)
+                        if (marked.isFailure) {
+                            hadPullGap = true
+                        }
                     }
                 }
+                if (hadPullGap) break
             }
         }
         if (pushedCount > 0 && !ledger.hasUnsyncedBatches(account)) {
@@ -554,6 +575,13 @@ class VaultOpsSync(
                 it.id == uploadedId && !it.trashed && it.phase == TaskPhase.COMPLETE
             } ?: return
             if (confirmedSnap.name != snapName) return
+            if (confirmedSnap.sizeBytes > 0L && confirmedSnap.sizeBytes != snapSizeBytes) {
+                PikoLog.w(
+                    TAG,
+                    "VaultOpsSync[#$round] compaction aborted: remote snapshot size mismatch (remote=${confirmedSnap.sizeBytes}B, local=${snapSizeBytes}B)",
+                )
+                return
+            }
 
             // Concurrent compaction guard: deterministically elect the single highest-ordered COMPLETE
             // snapshot as canonical.

@@ -871,7 +871,7 @@ class VaultOpsSyncResilienceAndScaleTest {
             assertEquals(1, plan.looseFilesToMove, "eLooseB inside fMixed moves individually")
             assertEquals(1, plan.unsourcedFileCount, "eNoSrc has no source link")
 
-            val outcome = VaultSourceOrganizer.executeGroupBySource(ledgerA, acct, plan).getOrThrow()
+            val outcome = VaultSourceOrganizer.executeGroupBySource(ledgerA, acct, plan, pruneEmptyShells = true).getOrThrow()
             assertEquals(3, outcome.groupCount)
             assertEquals(4, outcome.foldersMoved)
             assertEquals(1, outcome.filesMoved)
@@ -1506,7 +1506,7 @@ class VaultOpsSyncResilienceAndScaleTest {
                 val dupPlan = VaultSourceOrganizer.planGroupBySource(ledgerA, anchor.id)
                 assertEquals(1, dupPlan.emptyDuplicateShellCount)
                 assertTrue(dupPlan.canExecute)
-                VaultSourceOrganizer.executeGroupBySource(ledgerA, acct, dupPlan, nowMs = 50L).getOrThrow()
+                VaultSourceOrganizer.executeGroupBySource(ledgerA, acct, dupPlan, nowMs = 50L, pruneEmptyShells = true).getOrThrow()
                 assertTrue(repoA.isFolderGone("vdir:dupEmpty"), "Deleted duplicate shell should now be reported as gone")
                 assertFalse(repoA.isFolderGone("vdir:dupReal"), "Canonical non-empty group folder must remain active")
 
@@ -2276,6 +2276,206 @@ class VaultOpsSyncResilienceAndScaleTest {
                 assertFalse(syncedFileA.parentFolderId == "vdir:isoCommonInB", "Share A must NEVER sync into Share B's sibling CommonSub!")
                 val syncedParentFolder = isoSnap[VirtualVaultLocation.nodeIdOf(syncedFileA.parentFolderId)!!]
                 assertEquals("vdir:isoGA", syncedParentFolder?.parentFolderId, "Share A's CommonSub must be created inside Share A's own group folder")
+
+                // --- Round-2 Codex Regressions ---
+                // R2-1 (P0-01 residual): Canonical group folder containing ONLY foreign source B files + loose A file at root
+                //       must NEVER be moved as WholeFolder into Share B!
+                val swapAnchor = server.addFolder("SwapRoot")
+                val swapShareA = "SwapOwnAAA01"
+                val swapShareB = "SwapForBBB02"
+                val swapUrlA = "https://mypikpak.com/s/$swapShareA"
+                val swapUrlB = "https://mypikpak.com/s/$swapShareB"
+                val swapGrpAName = VaultSourceOrganizer.normalizeSourceLink(swapUrlA).baseName
+                val swapGrpBName = VaultSourceOrganizer.normalizeSourceLink(swapUrlB).baseName
+                ledgerA.applyLocalOps(
+                    acct,
+                    listOf(
+                        VaultOp.UpsertFolder("swGrpA", swapAnchor.id, swapGrpAName, 70L),
+                        VaultOp.UpsertFolder("swGrpB", swapAnchor.id, swapGrpBName, 71L),
+                        VaultOp.UpsertFile("swLooseA", swapAnchor.id, "loose_a.mp4", 10L, "GCID_SWA", swapUrlA, createdAt = 72L),
+                        VaultOp.UpsertFile("swForB", "vdir:swGrpA", "foreign_in_a.mp4", 20L, "GCID_SWB", swapUrlB, createdAt = 73L),
+                        VaultOp.UpsertFile("swOwnB", "vdir:swGrpB", "own_b.mp4", 30L, "GCID_SWB2", swapUrlB, createdAt = 74L),
+                    ),
+                    nowMs = 75L,
+                ).getOrThrow()
+                val swapPlan = VaultSourceOrganizer.planGroupBySource(ledgerA, swapAnchor.id)
+                VaultSourceOrganizer.executeGroupBySource(ledgerA, acct, swapPlan, nowMs = 76L).getOrThrow()
+                val swapSnap = ledgerA.activeNodesSnapshot()
+                assertEquals(swapAnchor.id, swapSnap["swGrpA"]?.parentFolderId, "Canonical swGrpA must remain directly under swapAnchor")
+                assertEquals(swapAnchor.id, swapSnap["swGrpB"]?.parentFolderId, "Canonical swGrpB must remain directly under swapAnchor")
+                assertEquals("vdir:swGrpA", swapSnap["swLooseA"]?.parentFolderId)
+                assertEquals("vdir:swGrpB", swapSnap["swForB"]?.parentFolderId)
+
+                // R2-2 (P1-01): Stale older UpsertFile (clock 200) must NOT resurrect a node deleted at clock 300!
+                val delNodeOps = listOf<VaultOp>(VaultOp.DeleteNode("nRes", deletedAt = 300L))
+                val delBatch300 = VaultOpBatch(
+                    batchId = "actorD-000001-dddd0001",
+                    actorId = "actorD",
+                    actorSeq = 1L,
+                    logicalClock = 300L,
+                    createdAt = 300L,
+                    parents = emptyList(),
+                    ops = delNodeOps,
+                    digest = AccountVaultLedger.computeBatchDigest("actorD", 1L, 300L, emptyList(), delNodeOps),
+                )
+                ledgerB.applyRemoteBatchesWithStats(acct, listOf("rf-del300" to delBatch300)).getOrThrow()
+                assertEquals(null, ledgerB.activeNodesSnapshot()["nRes"], "nRes should be deleted at clock 300")
+                val staleUpsertOps = listOf<VaultOp>(VaultOp.UpsertFile("nRes", anchor.id, "zombie.mp4", 1L, "GCID_Z", createdAt = 250L))
+                val staleUpsert250 = VaultOpBatch(
+                    batchId = "actorE-000001-eeee0001",
+                    actorId = "actorE",
+                    actorSeq = 1L,
+                    logicalClock = 250L,
+                    createdAt = 250L,
+                    parents = emptyList(),
+                    ops = staleUpsertOps,
+                    digest = AccountVaultLedger.computeBatchDigest("actorE", 1L, 250L, emptyList(), staleUpsertOps),
+                )
+                ledgerB.applyRemoteBatchesWithStats(acct, listOf("rf-up250" to staleUpsert250)).getOrThrow()
+                assertEquals(null, ledgerB.activeNodesSnapshot()["nRes"], "Older clock 250 upsert must NOT resurrect clock 300 tombstone")
+
+                // R2-3 (P1-07): countUnicodeCodePoints handles non-BMP emoji & CJK Ext-B surrogates accurately!
+                assertEquals(4L, AccountVaultLedger.countUnicodeCodePoints("a🎬𠮷b"))
+                assertEquals(6, "a🎬𠮷b".length)
+
+                // R2-4 (P1-10): Truncated 8-page ascending feed must NOT save shareUpdateTime even if skippedOldMod > 0!
+                val truncShareId = "TruncFeedShare88"
+                val tRoot = "VN4444444444eeeeee00000001"
+                val tOld = "VN4444444444eeeeee00000002"
+                val truncSaveMs = kotlin.time.Instant.parse("2026-12-20T00:00:00Z").toEpochMilliseconds()
+                ledgerA.applyLocalOps(
+                    acct,
+                    listOf(
+                        VaultOp.UpsertFolder("trOldF", anchor.id, "TruncOldDir", truncSaveMs),
+                        VaultOp.UpsertFile("trOldFile", "vdir:trOldF", "t.mp4", 10L, "GCID_TR1", "https://mypikpak.com/s/$truncShareId", createdAt = truncSaveMs),
+                    ),
+                    nowMs = truncSaveMs,
+                ).getOrThrow()
+                var truncPageCounter = 0
+                val truncSource = object : dev.piko.shared.state.ShareTreeDataSource {
+                    override suspend fun followedShares(pageToken: String, pageSize: Int): Result<FollowedShareListPage> =
+                        Result.success(
+                            FollowedShareListPage(
+                                code = 0,
+                                followCount = 1,
+                                shares = listOf(FollowedShare(shareId = truncShareId, shareName = "Trunc", shareUpdateTime = "2026-12-28T20:00:00Z")),
+                                nextPageToken = "",
+                            ),
+                        )
+
+                    override suspend fun shareInfo(shareId: String, passCode: String): Result<ShareInfo> =
+                        Result.success(
+                            ShareInfo(
+                                shareStatus = ShareStatus.OK,
+                                passCodeToken = "tok",
+                                title = "Trunc",
+                                fileNum = "1",
+                                files = listOf(FileStat(kind = FileKind.FOLDER, id = tRoot, parentId = "", name = "Trunc")),
+                                nextPageToken = "",
+                                isFollow = true,
+                            ),
+                        )
+
+                    override suspend fun shareFolderPage(shareId: String, passCodeToken: String, parentId: String, pageToken: String): Result<ShareFolderPage> =
+                        Result.success(
+                            ShareFolderPage(
+                                files = if (parentId == tRoot) {
+                                    listOf(FileStat(kind = FileKind.FOLDER, id = tOld, parentId = tRoot, name = "TruncOldDir", modifiedTime = "2026-11-01T00:00:00Z"))
+                                } else {
+                                    emptyList()
+                                },
+                                nextPageToken = "",
+                            ),
+                        )
+
+                    override suspend fun shareUpdatesForShare(shareId: String, pageToken: String, pageSize: Int): Result<ShareUpdateListPage> {
+                        truncPageCounter++
+                        return Result.success(
+                            ShareUpdateListPage(
+                                code = 0,
+                                records = listOf(ShareUpdateRecord(autoId = truncPageCounter.toLong(), shareId = shareId, folderPath = "/$tRoot/$tOld", folderName = "TruncOldDir")),
+                                nextPageToken = "next_$truncPageCounter", // always has more pages -> hits MAX_UPDATE_PAGES truncation!
+                            ),
+                        )
+                    }
+
+                    override suspend fun restoreFromShare(shareId: String, passCodeToken: String, fileIds: List<String>, toParentId: String, ancestorIds: List<String>): Result<Unit> =
+                        Result.success(Unit)
+
+                    override suspend fun createFolder(parentId: String, name: String): Result<String> = Result.success("stub-$name")
+                }
+                VaultShareIncrementalSync.syncShareIntoFolder(
+                    ledger = ledgerA,
+                    account = acct,
+                    dataSource = truncSource,
+                    targetFolderId = anchor.id,
+                    targetFolderName = "PackRoot",
+                    shareId = truncShareId,
+                    mode = VaultShareIncrementalSync.SyncMode.FAST_UPDATES,
+                    fallbackToFullScanIfNoFeed = false,
+                ).getOrThrow()
+                assertEquals(null, ledgerA.getShareSyncUpdateTime(truncShareId, anchor.id, expectedAccount = acct), "Truncated 8-page feed must NOT persist shareUpdateTime")
+
+                // R2-5 (P1-11 receiver causal gate + New P1 syncIfEnabled):
+                // Receiver with updateClock > localVaultClock must NOT 0-ms skip!
+                val causalShareId = "CausalGateShare66"
+                val futureClock = ledgerA.currentLogicalClock(acct) + 10_000L
+                ledgerA.saveShareSyncUpdateTime(causalShareId, anchor.id, "2026-12-28T21:00:00Z", expectedAccount = acct)
+                ledgerA.saveShareSyncUpdateClock(causalShareId, anchor.id, futureClock, expectedAccount = acct)
+                val causalShareInfoCalls = AtomicInteger(0)
+                val causalSource = object : dev.piko.shared.state.ShareTreeDataSource {
+                    override suspend fun followedShares(pageToken: String, pageSize: Int): Result<FollowedShareListPage> =
+                        Result.success(
+                            FollowedShareListPage(
+                                code = 0,
+                                followCount = 1,
+                                shares = listOf(FollowedShare(shareId = causalShareId, shareName = "Causal", shareUpdateTime = "2026-12-28T21:00:00Z")),
+                                nextPageToken = "",
+                            ),
+                        )
+
+                    override suspend fun shareInfo(shareId: String, passCode: String): Result<ShareInfo> {
+                        causalShareInfoCalls.incrementAndGet()
+                        return Result.success(ShareInfo(shareStatus = ShareStatus.OK, passCodeToken = "tok", title = "Causal", fileNum = "0", files = emptyList(), nextPageToken = "", isFollow = true))
+                    }
+
+                    override suspend fun shareFolderPage(shareId: String, passCodeToken: String, parentId: String, pageToken: String): Result<ShareFolderPage> =
+                        Result.success(ShareFolderPage(files = emptyList(), nextPageToken = ""))
+
+                    override suspend fun shareUpdatesForShare(shareId: String, pageToken: String, pageSize: Int): Result<ShareUpdateListPage> =
+                        Result.success(ShareUpdateListPage(code = 0, records = emptyList(), nextPageToken = ""))
+
+                    override suspend fun restoreFromShare(shareId: String, passCodeToken: String, fileIds: List<String>, toParentId: String, ancestorIds: List<String>): Result<Unit> =
+                        Result.success(Unit)
+
+                    override suspend fun createFolder(parentId: String, name: String): Result<String> = Result.success("stub-$name")
+                }
+                VaultShareIncrementalSync.syncShareIntoFolder(
+                    ledger = ledgerA,
+                    account = acct,
+                    dataSource = causalSource,
+                    targetFolderId = anchor.id,
+                    targetFolderName = "PackRoot",
+                    shareId = causalShareId,
+                    mode = VaultShareIncrementalSync.SyncMode.FAST_UPDATES,
+                    fallbackToFullScanIfNoFeed = false,
+                ).getOrThrow()
+                assertEquals(1, causalShareInfoCalls.get(), "Receiver behind causal updateClock must NOT 0-ms skip!")
+
+                // syncIfEnabled() must make ZERO remote calls when sync setting is disabled!
+                val remoteReadsWhenDisabled = AtomicInteger(0)
+                val disabledRemote = object : dev.piko.shared.sync.RemoteSettingsStore {
+                    override suspend fun read(account: String): String? {
+                        remoteReadsWhenDisabled.incrementAndGet()
+                        return null
+                    }
+                    override suspend fun write(account: String, text: String, stamp: Long) {
+                        remoteReadsWhenDisabled.incrementAndGet()
+                    }
+                }
+                val disabledCursorSync = dev.piko.shared.sync.ShareSyncCursorSync(providerA, repoA, disabledRemote, scope, MutableStateFlow(false))
+                assertFalse(disabledCursorSync.syncIfEnabled())
+                assertEquals(0, remoteReadsWhenDisabled.get(), "syncIfEnabled must do zero remote I/O when disabled")
             } finally {
                 repoA.durableStore?.close()
                 repoB.durableStore?.close()

@@ -564,7 +564,7 @@ class AccountVaultLedger(
                                 listOf(nextCharPos, 65_536L),
                             )
                             if (chunk.isNullOrEmpty()) return -1L
-                            nextCharPos += chunk.length.toLong()
+                            nextCharPos += countUnicodeCodePoints(chunk)
                             pendingBytes = chunk.encodeToByteArray()
                             pendingPos = 0
                         }
@@ -1670,6 +1670,113 @@ class AccountVaultLedger(
     fun mergeShareSyncUpdateTimes(remote: Map<String, String>, expectedAccount: String? = null): Map<String, String> =
         mergeShareSyncUpdateTimesOrNull(remote, expectedAccount).orEmpty()
 
+    /** Reads the causal vault logical clock recorded when `(shareId, targetFolderId)` was synced. */
+    fun getShareSyncUpdateClock(shareId: String, targetFolderId: String, expectedAccount: String? = null): Long? {
+        val cleanId = shareId.trim()
+        if (cleanId.isEmpty()) return null
+        val db = dbForAccount(expectedAccount) ?: return null
+        return runCatching {
+            db.readTransaction {
+                db.scalarString(
+                    "SELECT value FROM vault_ledger_meta WHERE key = ?",
+                    listOf("$SHARE_SYNC_UPDATE_CLOCK_KEY_PREFIX$cleanId:$targetFolderId"),
+                )?.toLongOrNull()
+            }
+        }.getOrNull()
+    }
+
+    /** Persists the causal vault logical clock monotonically for `(shareId, targetFolderId)`. */
+    fun saveShareSyncUpdateClock(shareId: String, targetFolderId: String, vaultClock: Long, expectedAccount: String? = null) {
+        val cleanId = shareId.trim()
+        if (cleanId.isEmpty() || vaultClock <= 0L) return
+        val db = dbForAccount(expectedAccount) ?: return
+        runCatching {
+            db.transaction {
+                val key = "$SHARE_SYNC_UPDATE_CLOCK_KEY_PREFIX$cleanId:$targetFolderId"
+                val existing = db.scalarString(
+                    "SELECT value FROM vault_ledger_meta WHERE key = ?",
+                    listOf(key),
+                )?.toLongOrNull() ?: 0L
+                if (vaultClock > existing) {
+                    db.execute(
+                        "INSERT OR REPLACE INTO vault_ledger_meta(key, value) VALUES (?, ?)",
+                        listOf(key, vaultClock.toString()),
+                    )
+                }
+            }
+        }
+    }
+
+    fun listAllShareSyncUpdateClocksOrNull(expectedAccount: String? = null): Map<String, Long>? {
+        val db = dbForAccount(expectedAccount) ?: return null
+        return runCatching {
+            db.readTransaction {
+                val out = LinkedHashMap<String, Long>()
+                db.query(
+                    "SELECT key, value FROM vault_ledger_meta WHERE key LIKE ? ORDER BY key",
+                    listOf("$SHARE_SYNC_UPDATE_CLOCK_KEY_PREFIX%"),
+                ).use { cursor ->
+                    while (cursor.next()) {
+                        val rawKey = cursor.string(0) ?: continue
+                        if (!rawKey.startsWith(SHARE_SYNC_UPDATE_CLOCK_KEY_PREFIX)) continue
+                        val suffix = rawKey.removePrefix(SHARE_SYNC_UPDATE_CLOCK_KEY_PREFIX)
+                        val clk = cursor.string(1)?.toLongOrNull() ?: continue
+                        if (suffix.isNotEmpty() && clk > 0L) out[suffix] = clk
+                    }
+                }
+                out
+            }
+        }.getOrNull()
+    }
+
+    fun mergeShareSyncUpdateClocksOrNull(remote: Map<String, Long>, expectedAccount: String? = null): Map<String, Long>? {
+        val db = dbForAccount(expectedAccount) ?: return null
+        return runCatching {
+            db.transaction {
+                val merged = LinkedHashMap<String, Long>()
+                db.query(
+                    "SELECT key, value FROM vault_ledger_meta WHERE key LIKE ? ORDER BY key",
+                    listOf("$SHARE_SYNC_UPDATE_CLOCK_KEY_PREFIX%"),
+                ).use { cursor ->
+                    while (cursor.next()) {
+                        val rawKey = cursor.string(0) ?: continue
+                        if (!rawKey.startsWith(SHARE_SYNC_UPDATE_CLOCK_KEY_PREFIX)) continue
+                        val suffix = rawKey.removePrefix(SHARE_SYNC_UPDATE_CLOCK_KEY_PREFIX)
+                        val clk = cursor.string(1)?.toLongOrNull() ?: continue
+                        if (suffix.isNotEmpty() && clk > 0L) merged[suffix] = clk
+                    }
+                }
+                for ((suffix, remoteClk) in remote) {
+                    val cleanSuffix = suffix.trim()
+                    if (cleanSuffix.isEmpty() || remoteClk <= 0L) continue
+                    val localClk = merged[cleanSuffix] ?: 0L
+                    if (remoteClk > localClk) {
+                        merged[cleanSuffix] = remoteClk
+                        db.execute(
+                            "INSERT OR REPLACE INTO vault_ledger_meta(key, value) VALUES (?, ?)",
+                            listOf("$SHARE_SYNC_UPDATE_CLOCK_KEY_PREFIX$cleanSuffix", remoteClk.toString()),
+                        )
+                    }
+                }
+                merged
+            }
+        }.getOrNull()
+    }
+
+    /** Returns the highest logical clock materialized in [account]'s ledger (snapshot + batches). */
+    fun currentLogicalClock(account: String): Long = withPikoLock(lock) {
+        val db = store.databaseFor(account) ?: return@withPikoLock 0L
+        runCatching {
+            db.readTransaction {
+                val snapClock = loadCheckpointMetaInDb(db)?.logicalClock ?: 0L
+                val batchClock = db.query("SELECT MAX(logical_clock) FROM vault_batches WHERE materialized = 1").use { c ->
+                    if (c.next()) c.long(0) else null
+                } ?: 0L
+                maxOf(snapClock, batchClock)
+            }
+        }.getOrDefault(0L)
+    }
+
     /** Clears the saved update cursor for `(shareId, targetFolderId)`. */
     fun clearShareSyncCursor(shareId: String, targetFolderId: String, expectedAccount: String? = null) {
         val cleanId = shareId.trim()
@@ -1684,6 +1791,10 @@ class AccountVaultLedger(
                 db.execute(
                     "DELETE FROM vault_ledger_meta WHERE key = ?",
                     listOf("$SHARE_SYNC_UPDATE_TIME_KEY_PREFIX$cleanId:$targetFolderId"),
+                )
+                db.execute(
+                    "DELETE FROM vault_ledger_meta WHERE key = ?",
+                    listOf("$SHARE_SYNC_UPDATE_CLOCK_KEY_PREFIX$cleanId:$targetFolderId"),
                 )
                 db.execute(
                     "DELETE FROM vault_ledger_meta WHERE key = ?",
@@ -2119,14 +2230,17 @@ class AccountVaultLedger(
         }
     }
 
-    fun hasUnsyncedBatches(account: String): Boolean = withPikoLock(lock) {
-        val db = store.databaseFor(account) ?: return@withPikoLock false
+    /** Returns `true`/`false`, or `null` if the database is unavailable or errored. */
+    fun hasUnsyncedBatchesOrNull(account: String): Boolean? = withPikoLock(lock) {
+        val db = store.databaseFor(account) ?: return@withPikoLock null
         runCatching {
             db.readTransaction {
                 db.query("SELECT 1 FROM vault_batches WHERE synced = 0 AND materialized = 1 LIMIT 1").use { it.next() }
             }
-        }.getOrDefault(false)
+        }.getOrNull()
     }
+
+    fun hasUnsyncedBatches(account: String): Boolean = hasUnsyncedBatchesOrNull(account) == true
 
     /**
      * Streams a memory-bounded page of unsynced materialized batches (at most [maxBatches] rows and
@@ -2216,9 +2330,13 @@ class AccountVaultLedger(
         }.logFailure(LEDGER_TAG, "Failed to mark unsynced vault batches space-full")
     }
 
-    fun markBatchesSynced(account: String, syncedBatchIdsAndRemoteIds: List<Pair<String, String>>) = withPikoLock(lock) {
-        if (syncedBatchIdsAndRemoteIds.isEmpty()) return@withPikoLock
-        val db = store.databaseFor(account) ?: return@withPikoLock
+    fun markBatchesSynced(
+        account: String,
+        syncedBatchIdsAndRemoteIds: List<Pair<String, String>>,
+    ): Result<Int> = withPikoLock(lock) {
+        if (syncedBatchIdsAndRemoteIds.isEmpty()) return@withPikoLock Result.success(0)
+        val db = store.databaseFor(account)
+            ?: return@withPikoLock Result.failure(IllegalStateException("Durable database unavailable for active account"))
         runCatching {
             db.transaction {
                 for ((batchId, remoteFileId) in syncedBatchIdsAndRemoteIds) {
@@ -2229,6 +2347,7 @@ class AccountVaultLedger(
                 }
             }
             reloadSyncSummaryOnlyLocked(account, db)
+            syncedBatchIdsAndRemoteIds.size
         }.logFailure(LEDGER_TAG, "Failed to batch-mark ${syncedBatchIdsAndRemoteIds.size} vault batches synced")
     }
 
@@ -3000,6 +3119,11 @@ class AccountVaultLedger(
                     if (existing != null && compareStamp(clock, actor, existing.updatedClock, existing.updatedActor) < 0) {
                         continue
                     }
+                    if (existing != null && existing.deletedClock != null &&
+                        compareStamp(clock, actor, existing.deletedClock, existing.deletedActor.orEmpty()) < 0
+                    ) {
+                        continue
+                    }
                     if (existing != null) {
                         dirtyParents += existing.parentFolderId
                         touched += existing.parentFolderId
@@ -3030,6 +3154,11 @@ class AccountVaultLedger(
                 is VaultOp.UpsertFile -> {
                     val existing = loadNodeInTx(db, op.nodeId)
                     if (existing != null && compareStamp(clock, actor, existing.updatedClock, existing.updatedActor) < 0) {
+                        continue
+                    }
+                    if (existing != null && existing.deletedClock != null &&
+                        compareStamp(clock, actor, existing.deletedClock, existing.deletedActor.orEmpty()) < 0
+                    ) {
                         continue
                     }
                     if (existing != null) {
@@ -4150,9 +4279,14 @@ class AccountVaultLedger(
                 val actorId = cursor.string(1) ?: continue
                 val actorSeq = cursor.long(2) ?: 0L
                 val logicalClock = cursor.long(3) ?: 0L
-                val parents = runCatching {
-                    json.decodeFromString(stringListSerializer, cursor.string(4).orEmpty())
-                }.getOrDefault(emptyList())
+                val rawParents = cursor.string(4).orEmpty()
+                val parents = if (rawParents.isBlank()) {
+                    emptyList()
+                } else {
+                    runCatching { json.decodeFromString(stringListSerializer, rawParents) }.getOrElse { err ->
+                        throw IllegalStateException("Corrupt vault batch parents_json for batch $batchId", err)
+                    }
+                }
                 val materialized = (cursor.long(5) ?: 1L) != 0L
                 out += BatchMeta(
                     batchId = batchId,
@@ -4196,9 +4330,14 @@ class AccountVaultLedger(
                 val actorId = cursor.string(1) ?: continue
                 val actorSeq = cursor.long(2) ?: 0L
                 val logicalClock = cursor.long(3) ?: 0L
-                val parents = runCatching {
-                    json.decodeFromString(stringListSerializer, cursor.string(4).orEmpty())
-                }.getOrDefault(emptyList())
+                val rawParents = cursor.string(4).orEmpty()
+                val parents = if (rawParents.isBlank()) {
+                    emptyList()
+                } else {
+                    runCatching { json.decodeFromString(stringListSerializer, rawParents) }.getOrElse { err ->
+                        throw IllegalStateException("Corrupt vault batch parents_json for batch $batchId", err)
+                    }
+                }
                 val ops = runCatching {
                     json.decodeFromString(opListSerializer, cursor.string(5).orEmpty())
                 }.getOrNull() ?: continue
@@ -4266,6 +4405,23 @@ class AccountVaultLedger(
     companion object {
         private const val SHARE_SYNC_CURSOR_KEY_PREFIX = "share_sync_cursor_v2:"
         private const val SHARE_SYNC_UPDATE_TIME_KEY_PREFIX = "share_sync_update_time_v1:"
+        private const val SHARE_SYNC_UPDATE_CLOCK_KEY_PREFIX = "share_sync_update_clock_v1:"
+
+        /** Counts Unicode code points (matching SQLite `substr(TEXT, ...)` character indexing). */
+        internal fun countUnicodeCodePoints(s: String): Long {
+            var count = 0L
+            var i = 0
+            while (i < s.length) {
+                val ch = s[i]
+                if (ch.isHighSurrogate() && i + 1 < s.length && s[i + 1].isLowSurrogate()) {
+                    i += 2
+                } else {
+                    i++
+                }
+                count++
+            }
+            return count
+        }
 
         internal fun isShareUpdateTimeNewer(candidate: String, existing: String?): Boolean {
             val cand = candidate.trim()

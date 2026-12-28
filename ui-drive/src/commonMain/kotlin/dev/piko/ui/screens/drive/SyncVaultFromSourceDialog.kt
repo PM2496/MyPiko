@@ -64,28 +64,28 @@ internal fun SyncVaultFromSourceDialog(
     val account = driveRepo.currentAccount
     val scope = rememberCoroutineScope()
 
-    var discovering by remember(folderId) { mutableStateOf(true) }
-    var sources by remember(folderId) { mutableStateOf<List<VaultShareIncrementalSync.DetectedShareSource>>(emptyList()) }
-    var selectedShareIds by remember(folderId) { mutableStateOf<Set<String>>(emptySet()) }
-    var passCode by remember(folderId) { mutableStateOf("") }
-    var needsPassCodePrompt by remember(folderId) { mutableStateOf(false) }
+    var discovering by remember(folderId, account) { mutableStateOf(true) }
+    var sources by remember(folderId, account) { mutableStateOf<List<VaultShareIncrementalSync.DetectedShareSource>>(emptyList()) }
+    var selectedShareIds by remember(folderId, account) { mutableStateOf<Set<String>>(emptySet()) }
+    var passCode by remember(folderId, account) { mutableStateOf("") }
+    var needsPassCodePrompt by remember(folderId, account) { mutableStateOf(false) }
 
-    var syncMode by remember(folderId) { mutableStateOf(VaultShareIncrementalSync.SyncMode.FAST_UPDATES) }
-    var autoFollow by remember(folderId) { mutableStateOf(true) }
+    var syncMode by remember(folderId, account) { mutableStateOf(VaultShareIncrementalSync.SyncMode.FAST_UPDATES) }
+    var autoFollow by remember(folderId, account) { mutableStateOf(true) }
 
     // Optional on-demand probe when exactly 1 share link is selected.
-    var probing by remember(folderId) { mutableStateOf(false) }
-    var probeResult by remember(folderId) { mutableStateOf<VaultShareIncrementalSync.ShareSyncProbe?>(null) }
-    var selectedSubfolderIds by remember(folderId) { mutableStateOf<Set<String>>(emptySet()) }
+    var probing by remember(folderId, account) { mutableStateOf(false) }
+    var probeResult by remember(folderId, account) { mutableStateOf<VaultShareIncrementalSync.ShareSyncProbe?>(null) }
+    var selectedSubfolderIds by remember(folderId, account) { mutableStateOf<Set<String>>(emptySet()) }
 
-    var syncing by remember(folderId) { mutableStateOf(false) }
-    var syncJob by remember(folderId) { mutableStateOf<Job?>(null) }
-    var batchStepLabel by remember(folderId) { mutableStateOf("") }
-    var progress by remember(folderId) { mutableStateOf<VaultShareIncrementalSync.SyncProgress?>(null) }
-    var errorMessage by remember(folderId) { mutableStateOf<String?>(null) }
-    var infoNotice by remember(folderId) { mutableStateOf<String?>(null) }
+    var syncing by remember(folderId, account) { mutableStateOf(false) }
+    var syncJob by remember(folderId, account) { mutableStateOf<Job?>(null) }
+    var batchStepLabel by remember(folderId, account) { mutableStateOf("") }
+    var progress by remember(folderId, account) { mutableStateOf<VaultShareIncrementalSync.SyncProgress?>(null) }
+    var errorMessage by remember(folderId, account) { mutableStateOf<String?>(null) }
+    var infoNotice by remember(folderId, account) { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(folderId, ledger) {
+    LaunchedEffect(folderId, account, ledger) {
         discovering = true
         errorMessage = null
         infoNotice = null
@@ -97,8 +97,8 @@ internal fun SyncVaultFromSourceDialog(
             selectedShareIds = emptySet()
             discovering = false
         } else {
-            // Pull latest cloud cursors in the background while discovering local share links.
-            scope.launch { services.shareSyncCursorSync.syncNow() }
+            // Pull latest cloud cursors in the background ONLY when cloud sync is enabled.
+            scope.launch { services.shareSyncCursorSync.syncIfEnabled() }
             val found = VaultShareIncrementalSync.discoverShareSources(ledger, folderId)
             sources = found
             // Default: select all links when <= 10 (or first link if single); user can toggle any/all.
@@ -112,7 +112,7 @@ internal fun SyncVaultFromSourceDialog(
     val singleSelectedSource = selectedSources.singleOrNull()
 
     // Auto-probe when exactly 1 share link is selected to show update-feed status & selectable subfolders.
-    LaunchedEffect(singleSelectedSource?.shareId, ledger) {
+    LaunchedEffect(singleSelectedSource?.shareId, account, ledger) {
         val src = singleSelectedSource
         if (src == null || ledger == null) {
             probeResult = null
@@ -134,6 +134,7 @@ internal fun SyncVaultFromSourceDialog(
             shareId = src.shareId,
             passCode = src.savedPassCode,
             sourceUrl = src.rawUrl,
+            account = account,
             preloadedLatestFileCreatedAtMs = src.latestLocalCreatedAtMs,
             usePreloadedLatestFileCreatedAt = true,
         )
@@ -691,8 +692,8 @@ internal fun SyncVaultFromSourceDialog(
                     syncJob = scope.launch {
                         val allTouched = LinkedHashSet<String>()
                         try {
-                            // Ensure we have the freshest cloud share-sync cursors before checking feeds.
-                            services.shareSyncCursorSync.syncNow()
+                            // Ensure we have the freshest cloud share-sync cursors (only when cloud sync is enabled).
+                            services.shareSyncCursorSync.syncIfEnabled()
                             var totalAdded = 0
                             var totalSkipped = 0
                             var totalFoldersScanned = 0
@@ -734,6 +735,7 @@ internal fun SyncVaultFromSourceDialog(
                                     )
                                 }
                                 val effectiveCode = if (isSingle) passCode else src.savedPassCode
+                                val revBeforeLink = targetLedger.projection.value.revision
                                 val result = VaultShareIncrementalSync.syncShareIntoFolder(
                                     ledger = targetLedger,
                                     account = targetAccount,
@@ -751,18 +753,19 @@ internal fun SyncVaultFromSourceDialog(
                                     preloadedLatestFileCreatedAtMs = src.latestLocalCreatedAtMs,
                                     usePreloadedLatestFileCreatedAt = true,
                                     preloadedFollowedUpdateTimes = followedUpdateTimes,
+                                    onBatchTouched = { allTouched += it },
                                     onProgress = { progress = it },
                                 )
+                                if (!isSingle && targetLedger.projection.value.revision != revBeforeLink) {
+                                    // Refresh shared skeleton even if the link partially committed then failed!
+                                    sharedSkeleton = VaultShareIncrementalSync.preloadFolderSkeleton(targetLedger, folderId)
+                                }
                                 result.onSuccess { outcome ->
                                     singleOutcome = outcome
                                     allTouched += outcome.touchedFolders
                                     totalAdded += outcome.addedFiles
                                     totalSkipped += outcome.skippedFiles
                                     totalFoldersScanned += outcome.foldersScanned
-                                    if (!isSingle && outcome.addedFolders > 0) {
-                                        // Refresh shared skeleton so subsequent links in the batch see newly created folders.
-                                        sharedSkeleton = VaultShareIncrementalSync.preloadFolderSkeleton(targetLedger, folderId)
-                                    }
                                     if (chosenMode == VaultShareIncrementalSync.SyncMode.FAST_UPDATES &&
                                         outcome.foldersScanned == 0 &&
                                         !outcome.serverUpdatesAvailable
@@ -793,8 +796,8 @@ internal fun SyncVaultFromSourceDialog(
                                 }
                             }
 
-                            // Immediately push newly advanced cursors to cloud for other devices (deferred if outbox unsynced).
-                            scope.launch { services.shareSyncCursorSync.syncNow() }
+                            // Push newly advanced cursors to cloud ONLY when cloud sync is enabled (deferred if outbox unsynced).
+                            scope.launch { services.shareSyncCursorSync.syncIfEnabled() }
 
                             if (isSingle && singleOutcome != null) {
                                 val outcome = singleOutcome

@@ -957,9 +957,17 @@ class ShareTreeBrowser(
                     suspend fun flushBuffer() {
                         if (buffer.isEmpty()) return
                         currentCoroutineContext().ensureActive()
-                        val batch = buffer.toList()
+                        val batchLimit = currentBatchLimit()
+                        val snapshot = buffer.toList()
                         buffer.clear()
-                        batchChannel.send(batch)
+                        if (snapshot.size <= batchLimit) {
+                            batchChannel.send(snapshot)
+                        } else {
+                            for (chunk in snapshot.chunked(batchLimit)) {
+                                currentCoroutineContext().ensureActive()
+                                batchChannel.send(chunk)
+                            }
+                        }
                     }
 
                     suspend fun fetchFolderTask(task: FolderTask, folderSafetyCap: Int): FolderFetchResult {

@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -56,11 +57,13 @@ class ShareSyncCursorSync(
         val version: Int = SCHEMA_VERSION,
         val cursors: Map<String, Long> = emptyMap(),
         val updateTimes: Map<String, String> = emptyMap(),
+        val updateClocks: Map<String, Long> = emptyMap(),
     )
 
     internal data class SyncState(
         val cursors: Map<String, Long> = emptyMap(),
         val updateTimes: Map<String, String> = emptyMap(),
+        val updateClocks: Map<String, Long> = emptyMap(),
     )
 
     @OptIn(FlowPreview::class)
@@ -94,6 +97,12 @@ class ShareSyncCursorSync(
 
     suspend fun syncNow(): Boolean = syncSnapshot().isSuccess
 
+    /** Runs sync ONLY when user settings have cloud sync enabled (safe for automatic UI triggers). */
+    suspend fun syncIfEnabled(): Boolean {
+        if (!enabled.first()) return false
+        return syncNow()
+    }
+
     private suspend fun syncSnapshot(expectedAccount: String? = null): Result<Map<String, Long>> = lock.withLock {
         val ledger = driveRepo.vaultLedger ?: return@withLock Result.success(emptyMap())
         val account = clients.currentClient.value?.account
@@ -124,6 +133,8 @@ class ShareSyncCursorSync(
             ?: throw IllegalStateException("Durable database unavailable for share cursor read")
         val localUpdateTimesBefore = ledger.listAllShareSyncUpdateTimesOrNull(account)
             ?: throw IllegalStateException("Durable database unavailable for share update-time read")
+        val localUpdateClocksBefore = ledger.listAllShareSyncUpdateClocksOrNull(account)
+            ?: throw IllegalStateException("Durable database unavailable for share update-clock read")
         val text = remote.read(account)
         checkAccount(account)
         val remoteState = if (text != null) {
@@ -138,24 +149,31 @@ class ShareSyncCursorSync(
             ?: throw IllegalStateException("Durable database unavailable for share cursor merge")
         val mergedUpdateTimes = ledger.mergeShareSyncUpdateTimesOrNull(remoteState.updateTimes, account)
             ?: throw IllegalStateException("Durable database unavailable for share update-time merge")
-        val hasAny = mergedCursors.isNotEmpty() || mergedUpdateTimes.isNotEmpty()
-        val needsPush = hasAny && (mergedCursors != remoteState.cursors || mergedUpdateTimes != remoteState.updateTimes)
+        val mergedUpdateClocks = ledger.mergeShareSyncUpdateClocksOrNull(remoteState.updateClocks, account)
+            ?: throw IllegalStateException("Durable database unavailable for share update-clock merge")
+        val hasAny = mergedCursors.isNotEmpty() || mergedUpdateTimes.isNotEmpty() || mergedUpdateClocks.isNotEmpty()
+        val needsPush = hasAny && (
+            mergedCursors != remoteState.cursors ||
+                mergedUpdateTimes != remoteState.updateTimes ||
+                mergedUpdateClocks != remoteState.updateClocks
+            )
         // Causal ordering guard: do NOT publish advanced cursors/updateTimes to cloud while local
-        // vault reference batches are still unsynced; wait until VaultOpsSync finishes uploading them!
-        val hasUnsyncedVaultBatches = needsPush && ledger.hasUnsyncedBatches(account)
+        // vault reference batches are still unsynced (or DB check is unavailable)!
+        val unsyncedCheck = if (needsPush) ledger.hasUnsyncedBatchesOrNull(account) else false
+        val hasUnsyncedVaultBatches = needsPush && (unsyncedCheck != false)
         val pushed = needsPush && !hasUnsyncedVaultBatches
         if (pushed) {
             checkAccount(account)
-            remote.write(account, encode(mergedCursors, mergedUpdateTimes), now())
+            remote.write(account, encode(mergedCursors, mergedUpdateTimes, mergedUpdateClocks), now())
             checkAccount(account)
         } else if (hasUnsyncedVaultBatches) {
-            PikoLog.d(TAG, "Deferring share sync cursor push until local vault-ops outbox drains")
+            PikoLog.d(TAG, "Deferring share sync cursor push until local vault-ops outbox drains (check=$unsyncedCheck)")
         }
         PikoLog.i(
             TAG,
             "Share sync cursors synced: cursors(local=${localCursorsBefore.size}, remote=${if (text == null) "none" else remoteState.cursors.size.toString()}, merged=${mergedCursors.size}), " +
                 "updateTimes(local=${localUpdateTimesBefore.size}, remote=${if (text == null) "none" else remoteState.updateTimes.size.toString()}, merged=${mergedUpdateTimes.size}), " +
-                "pushed=$pushed, deferredOutbox=$hasUnsyncedVaultBatches",
+                "updateClocks(local=${localUpdateClocksBefore.size}, merged=${mergedUpdateClocks.size}), pushed=$pushed, deferredOutbox=$hasUnsyncedVaultBatches",
         )
         return mergedCursors
     }
@@ -174,6 +192,7 @@ class ShareSyncCursorSync(
         internal fun encode(
             cursors: Map<String, Long>,
             updateTimes: Map<String, String> = emptyMap(),
+            updateClocks: Map<String, Long> = emptyMap(),
         ): String {
             val sortedCursors = LinkedHashMap<String, Long>(cursors.size)
             for (k in cursors.keys.sorted()) {
@@ -185,9 +204,19 @@ class ShareSyncCursorSync(
                 val v = updateTimes[k]?.trim() ?: continue
                 if (k.isNotBlank() && v.isNotEmpty()) sortedUpdateTimes[k] = v
             }
+            val sortedUpdateClocks = LinkedHashMap<String, Long>(updateClocks.size)
+            for (k in updateClocks.keys.sorted()) {
+                val v = updateClocks[k] ?: continue
+                if (k.isNotBlank() && v > 0L) sortedUpdateClocks[k] = v
+            }
             return json.encodeToString(
                 Payload.serializer(),
-                Payload(version = SCHEMA_VERSION, cursors = sortedCursors, updateTimes = sortedUpdateTimes),
+                Payload(
+                    version = SCHEMA_VERSION,
+                    cursors = sortedCursors,
+                    updateTimes = sortedUpdateTimes,
+                    updateClocks = sortedUpdateClocks,
+                ),
             )
         }
 
@@ -205,7 +234,12 @@ class ShareSyncCursorSync(
                 val cleanVal = v.trim()
                 if (cleanKey.isNotEmpty() && cleanVal.isNotEmpty()) updateTimes[cleanKey] = cleanVal
             }
-            return SyncState(cursors = cursors, updateTimes = updateTimes)
+            val updateClocks = LinkedHashMap<String, Long>(payload.updateClocks.size)
+            for ((k, v) in payload.updateClocks) {
+                val clean = k.trim()
+                if (clean.isNotEmpty() && v > 0L) updateClocks[clean] = v
+            }
+            return SyncState(cursors = cursors, updateTimes = updateTimes, updateClocks = updateClocks)
         }
 
         internal fun decode(text: String): Map<String, Long>? = decodeState(text)?.cursors
