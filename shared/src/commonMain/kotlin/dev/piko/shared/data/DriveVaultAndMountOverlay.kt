@@ -129,16 +129,50 @@ internal class DriveVaultAndMountOverlay(
     private val ledgerProjectionFlow: Flow<AccountVaultLedger.Projection> =
         ctx.vaultLedger?.projection ?: MutableStateFlow(AccountVaultLedger.Projection())
 
+    /**
+     * Lightweight [Set] view over physical vaulted folders plus on-demand virtual (`vdir:`) folder
+     * membership backed by [AccountVaultLedger] SQLite indexes, avoiding copying hundreds of
+     * thousands of virtual folder IDs into heap [HashSet]s on every ledger revision.
+     */
+    private class VirtualFolderBackedSet(
+        private val physicalBase: Set<String>,
+        private val activeVirtualFolderCount: Int,
+        private val ledgerRevision: Long,
+        private val hasVirtualFolder: (String) -> Boolean,
+    ) : AbstractSet<String>() {
+        override val size: Int get() = physicalBase.size + activeVirtualFolderCount
+        override fun isEmpty(): Boolean = physicalBase.isEmpty() && activeVirtualFolderCount == 0
+        override fun iterator(): Iterator<String> = physicalBase.iterator()
+        override fun contains(element: String): Boolean =
+            if (VirtualVaultLocation.isVirtualFolder(element)) hasVirtualFolder(element) else element in physicalBase
+
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other is VirtualFolderBackedSet) {
+                return ledgerRevision == other.ledgerRevision &&
+                    activeVirtualFolderCount == other.activeVirtualFolderCount &&
+                    physicalBase == other.physicalBase
+            }
+            if (activeVirtualFolderCount > 0) return false
+            return super.equals(other)
+        }
+
+        override fun hashCode(): Int = 31 * (31 * physicalBase.hashCode() + activeVirtualFolderCount) + ledgerRevision.hashCode()
+    }
+
     val fullyVaultedFolders: StateFlow<Set<String>> by lazy {
         combine(
             ctx.listing.childContents.fullyVaultedFolders,
             vaultedFolders,
             ledgerProjectionFlow,
         ) { full, marked, ledgerProj ->
-            val virtualIds = ledgerProj.activeById.values.asSequence()
-                .filter { it.isFolder }
-                .mapTo(HashSet()) { it.virtualFolderId }
-            (full intersect marked) + virtualIds
+            val physicalFull = full intersect marked
+            val ledger = ctx.vaultLedger
+            if (ledger != null && ledgerProj.activeFolderCount > 0) {
+                VirtualFolderBackedSet(physicalFull, ledgerProj.activeFolderCount, ledgerProj.revision, ledger::hasVirtualFolder)
+            } else {
+                physicalFull
+            }
         }.stateIn(ctx.backgroundScope, SharingStarted.Eagerly, emptySet())
     }
 
@@ -169,10 +203,12 @@ internal class DriveVaultAndMountOverlay(
                     cur = treeState.entries[cur]?.parentId ?: break
                 }
             }
-            for (node in ledgerProj.activeById.values) {
-                if (node.isFolder) base += node.virtualFolderId
+            val ledger = ctx.vaultLedger
+            if (ledger != null && ledgerProj.activeFolderCount > 0) {
+                VirtualFolderBackedSet(base, ledgerProj.activeFolderCount, ledgerProj.revision, ledger::hasVirtualFolder)
+            } else {
+                base
             }
-            base
         }.stateIn(ctx.backgroundScope, SharingStarted.Eagerly, emptySet())
     }
 

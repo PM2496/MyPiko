@@ -337,14 +337,13 @@ private fun buildLedgerSpaceItems(
     parentFolderId: String,
     includePreviews: Boolean,
 ): List<SpaceNodeItem> {
-    val proj = ledger.projection.value
-    val children = proj.childrenByParent[parentFolderId].orEmpty()
+    val children = ledger.childrenWithSubtreeUsage(parentFolderId)
     if (children.isEmpty()) return emptyList()
     val previewOrder = compareByDescending<SpacePreviewBlock> { it.bytes }.thenBy { it.name }.thenBy { it.id }
     val out = ArrayList<SpaceNodeItem>(children.size)
-    for (node in children) {
+    for ((node, usage) in children) {
         if (node.isFolder) {
-            val (fCount, vBytes) = proj.subtreeBytesByFolderId[node.virtualFolderId] ?: (0 to 0L)
+            val (fCount, vBytes) = usage ?: (0 to 0L)
             val previews = if (includePreviews) {
                 buildLedgerPreviewBlocks(ledger, node.virtualFolderId, 24, previewOrder)
             } else {
@@ -389,13 +388,12 @@ private fun buildLedgerPreviewBlocks(
     limit: Int,
     order: Comparator<SpacePreviewBlock>,
 ): List<SpacePreviewBlock> {
-    val proj = ledger.projection.value
-    val kids = proj.childrenByParent[folderId].orEmpty()
+    val kids = ledger.childrenWithSubtreeUsage(folderId)
     if (kids.isEmpty() || limit <= 0) return emptyList()
     val blocks = ArrayList<SpacePreviewBlock>(kids.size)
-    for (child in kids) {
+    for ((child, usage) in kids) {
         if (child.isFolder) {
-            val (cnt, b) = proj.subtreeBytesByFolderId[child.virtualFolderId] ?: (0 to 0L)
+            val (cnt, b) = usage ?: (0 to 0L)
             if (b > 0L) {
                 blocks += SpacePreviewBlock(
                     id = child.virtualFolderId,

@@ -4,6 +4,7 @@ import dev.piko.data.repository.isPlayableVideo
 import dev.piko.data.repository.isPreviewableImage
 import dev.piko.shared.log.PikoLog
 import dev.piko.shared.log.logFailure
+import dev.piko.shared.memory.currentHeapUsageSnapshot
 import dev.piko.shared.search.prepareCjkQuery
 import dev.piko.shared.util.PikoLock
 import dev.piko.shared.util.withPikoLock
@@ -15,6 +16,7 @@ import io.github.nihildigit.pikpak.SearchHit
 import io.github.nihildigit.pikpak.TaskPhase
 import kotlin.time.Clock
 import kotlin.time.Instant
+import kotlin.time.TimeSource
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -34,6 +36,10 @@ import kotlinx.serialization.json.Json
 
 private const val LEDGER_TAG = "AccountVaultLedger"
 private const val REAL_PARENT_PREFIX = "real:"
+private const val META_KEY_STATS_VERSION = "stats_schema_version"
+private const val META_KEY_APPLIED_SNAPSHOTS = "applied_snapshot_files"
+private const val CURRENT_STATS_VERSION = "1"
+private const val MAX_TRACKED_APPLIED_SNAPSHOTS = 64
 
 enum class VaultBatchSyncState(val wireName: String) {
     PENDING("PENDING"),
@@ -172,6 +178,46 @@ data class VaultCheckpointSnapshot(
     val digest: String,
 )
 
+data class VaultCheckpointMeta(
+    val schema: Int,
+    val logicalClock: Long,
+    val actorId: String,
+    val createdAt: Long,
+    val coveredBatchIds: List<String>,
+    val leafBatchIds: List<String>,
+    val digest: String,
+)
+
+data class VaultBatchApplyStats(
+    val insertedCount: Int,
+    val skippedDigestCount: Int,
+    val promotedCount: Int,
+    val pendingUnmaterializedCount: Int,
+    val usedFullReplay: Boolean,
+    val activeNodeCount: Int,
+    val touchedFolders: Set<String>,
+)
+
+data class VaultSnapshotApplyStats(
+    val applied: Boolean,
+    val skippedAsCovered: Boolean,
+    val nodeCount: Int,
+    val promotedCount: Int,
+    val pendingUnmaterializedCount: Int,
+    val activeNodeCount: Int,
+    val touchedFolders: Set<String>,
+)
+
+data class VaultLedgerDiagnostics(
+    val totalBatches: Int,
+    val syncedBatches: Int,
+    val unsyncedBatches: Int,
+    val unmaterializedBatches: Int,
+    val checkpointCoveredCount: Int,
+    val activeNodeCount: Int,
+    val activeFolderCount: Int,
+)
+
 data class LocalOpsReport(
     val touchedFolders: Set<String>,
     val skippedMoveIds: Set<String> = emptySet(),
@@ -184,10 +230,12 @@ data class VirtualImportOutcome(
 )
 
 /**
- * Account-scoped durable virtual reference ledger (`vault_batches` + `vault_nodes`).
+ * Account-scoped durable virtual reference ledger (`vault_batches` + `vault_nodes` + `vault_folder_stats`).
  *
- * Commits `以引用保存` subtrees locally in a single SQLite transaction (< 10 ms, zero foreground
- * cloud requests) and replicates operation batches asynchronously under `.piko/vault-ops/`.
+ * Disk (SQLite WAL) owns all virtual files, folders, checkpoint baseline nodes, and folder aggregates.
+ * The in-memory [Projection] keeps only lightweight account/revision/sync metadata and real anchor IDs
+ * so multi-million-node reference trees stay within Android's 512 MiB heap limit during sync, browsing,
+ * and cold start.
  */
 class AccountVaultLedger(
     val store: PikoDurableStore,
@@ -261,17 +309,49 @@ class AccountVaultLedger(
         )
     }
 
+    /**
+     * Lightweight heap projection. Never holds the full `vault_nodes` table; callers query
+     * individual folders/nodes via [AccountVaultLedger] methods backed by SQLite WAL indexes.
+     */
     data class Projection(
         val account: String? = null,
-        val activeById: Map<String, NodeRecord> = emptyMap(),
-        val childrenByParent: Map<String, List<NodeRecord>> = emptyMap(),
-        val coverByFolderId: Map<String, String> = emptyMap(),
+        val revision: Long = 0L,
         val realFoldersWithVault: Set<String> = emptySet(),
-        val subtreeBytesByFolderId: Map<String, Pair<Int, Long>> = emptyMap(),
+        val activeNodeCount: Int = 0,
+        val activeFolderCount: Int = 0,
         val unsyncedCount: Int = 0,
         val unmaterializedCount: Int = 0,
         val syncState: VaultBatchSyncState = VaultBatchSyncState.SYNCED,
     )
+
+    private data class BatchMeta(
+        val batchId: String,
+        val actorId: String,
+        val actorSeq: Long,
+        val logicalClock: Long,
+        val parents: List<String>,
+        val materialized: Boolean,
+    )
+
+    private data class ParentAndKind(
+        val parentFolderId: String,
+        val isFolder: Boolean,
+        val isActive: Boolean,
+    )
+
+    private data class PromoteReport(
+        val promotedAny: Boolean,
+        val promotedCount: Int,
+        val usedFullReplay: Boolean,
+        val touchedFolders: Set<String>,
+    )
+
+    private class FolderStatAcc {
+        var count: Int = 0
+        var bytes: Long = 0L
+        var firstVideo: String? = null
+        var firstImage: String? = null
+    }
 
     private val lock = PikoLock()
     private val _projection = MutableStateFlow(Projection())
@@ -292,16 +372,32 @@ class AccountVaultLedger(
 
     init {
         store.registerAccountHook { account, db ->
-            if (account != null && db != null) {
-                initializeSchema(db)
-                reloadProjection(account, db)
-            } else {
-                _projection.value = Projection()
+            withPikoLock(lock) {
+                if (account != null && db != null) {
+                    val mark = TimeSource.Monotonic.markNow()
+                    initializeSchemaAndMigrateLocked(db)
+                    publishProjectionLocked(account, db, bumpRevision = true)
+                    val proj = _projection.value
+                    val heap = currentHeapUsageSnapshot()?.formatMiB() ?: "n/a"
+                    PikoLog.i(
+                        LEDGER_TAG,
+                        "Vault ledger ready: activeNodes=${proj.activeNodeCount}, folders=${proj.activeFolderCount}, " +
+                            "anchors=${proj.realFoldersWithVault.size}, unsynced=${proj.unsyncedCount}, " +
+                            "unmaterialized=${proj.unmaterializedCount}, elapsedMs=${mark.elapsedNow().inWholeMilliseconds}, heap=$heap",
+                    )
+                } else {
+                    _projection.value = Projection()
+                }
             }
         }
     }
 
-    private fun initializeSchema(db: PikoTreeDatabase) = db.transaction {
+    private fun activeDbOrNull(): PikoTreeDatabase? {
+        val account = _projection.value.account ?: return null
+        return store.databaseFor(account)
+    }
+
+    private fun initializeSchemaAndMigrateLocked(db: PikoTreeDatabase) = db.transaction {
         db.execute(
             """
             CREATE TABLE IF NOT EXISTS vault_batches (
@@ -325,10 +421,71 @@ class AccountVaultLedger(
         }
         db.execute("CREATE INDEX IF NOT EXISTS idx_vault_batches_synced ON vault_batches(synced, created_at)")
         db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_vault_batches_mat_order ON vault_batches(materialized, logical_clock, actor_id, actor_seq, batch_id)",
+        )
+        db.execute(
             """
             CREATE TABLE IF NOT EXISTS vault_checkpoint (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 snapshot_json TEXT NOT NULL
+            )
+            """.trimIndent(),
+        )
+        db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS vault_checkpoint_meta (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                schema_version INTEGER NOT NULL,
+                logical_clock INTEGER NOT NULL,
+                actor_id TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                covered_batch_ids_json TEXT NOT NULL,
+                leaf_batch_ids_json TEXT NOT NULL,
+                digest TEXT NOT NULL
+            )
+            """.trimIndent(),
+        )
+        db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS vault_checkpoint_nodes (
+                node_id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                parent_ref TEXT NOT NULL,
+                name TEXT NOT NULL,
+                size INTEGER NOT NULL DEFAULT 0,
+                gcid TEXT NOT NULL DEFAULT '',
+                source TEXT,
+                meta_json TEXT,
+                restored_file_id TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                updated_clock INTEGER NOT NULL,
+                updated_actor TEXT NOT NULL,
+                deleted_at INTEGER,
+                deleted_clock INTEGER,
+                deleted_actor TEXT
+            )
+            """.trimIndent(),
+        )
+        db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS vault_checkpoint_staging (
+                node_id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                parent_ref TEXT NOT NULL,
+                name TEXT NOT NULL,
+                size INTEGER NOT NULL DEFAULT 0,
+                gcid TEXT NOT NULL DEFAULT '',
+                source TEXT,
+                meta_json TEXT,
+                restored_file_id TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                updated_clock INTEGER NOT NULL,
+                updated_actor TEXT NOT NULL,
+                deleted_at INTEGER,
+                deleted_clock INTEGER,
+                deleted_actor TEXT
             )
             """.trimIndent(),
         )
@@ -355,80 +512,287 @@ class AccountVaultLedger(
             """.trimIndent(),
         )
         db.execute("CREATE INDEX IF NOT EXISTS idx_vault_nodes_parent ON vault_nodes(parent_ref, deleted_at)")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_vault_nodes_kind_active ON vault_nodes(kind, deleted_at, parent_ref)")
+        db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS vault_folder_stats (
+                folder_id TEXT PRIMARY KEY,
+                file_count INTEGER NOT NULL,
+                total_bytes INTEGER NOT NULL,
+                cover_token TEXT
+            )
+            """.trimIndent(),
+        )
+        db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS vault_ledger_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+            """.trimIndent(),
+        )
+
+        // One-time migration from legacy monolithic vault_checkpoint(id=1, snapshot_json) into split tables.
+        val hasSplitMeta = db.scalarString("SELECT digest FROM vault_checkpoint_meta WHERE id = 1") != null
+        if (!hasSplitMeta) {
+            val legacyJson = db.scalarString("SELECT snapshot_json FROM vault_checkpoint WHERE id = 1")
+                ?.takeIf { it.isNotBlank() }
+            if (legacyJson != null) {
+                val legacyBytes = legacyJson.encodeToByteArray()
+                db.execute("DELETE FROM vault_checkpoint_nodes")
+                val header = VaultSnapshotStreaming.parseSnapshotBytes(legacyBytes) { node ->
+                    upsertCheckpointNodeInTx(db, "vault_checkpoint_nodes", node)
+                }
+                if (header != null) {
+                    writeCheckpointMetaInTx(
+                        db = db,
+                        meta = VaultCheckpointMeta(
+                            schema = header.schema,
+                            logicalClock = header.logicalClock,
+                            actorId = header.actorId,
+                            createdAt = header.createdAt,
+                            coveredBatchIds = header.coveredBatchIds,
+                            leafBatchIds = header.leafBatchIds,
+                            digest = header.digest,
+                        ),
+                    )
+                    db.execute("DELETE FROM vault_checkpoint")
+                    PikoLog.i(LEDGER_TAG, "Migrated legacy vault checkpoint into split SQLite tables (nodes=${header.nodeCount})")
+                }
+            }
+        }
+
+        // One-time population of vault_folder_stats for upgraded databases.
+        val statsVersion = db.scalarString("SELECT value FROM vault_ledger_meta WHERE key = ?", listOf(META_KEY_STATS_VERSION))
+        if (statsVersion != CURRENT_STATS_VERSION) {
+            recomputeAllFolderStatsInTx(db)
+            db.execute(
+                "INSERT OR REPLACE INTO vault_ledger_meta(key, value) VALUES (?, ?)",
+                listOf(META_KEY_STATS_VERSION, CURRENT_STATS_VERSION),
+            )
+        }
     }
 
     fun hasVirtualFolder(folderId: String): Boolean {
         val nodeId = VirtualVaultLocation.nodeIdOf(folderId) ?: return false
-        val node = _projection.value.activeById[nodeId] ?: return false
-        return node.isFolder
+        val db = activeDbOrNull() ?: return false
+        return runCatching {
+            db.readTransaction {
+                val info = loadParentAndKindInDb(db, nodeId) ?: return@readTransaction false
+                info.isFolder && info.isActive && isParentChainReachableInDb(db, info.parentFolderId, initialVisited = nodeId)
+            }
+        }.getOrDefault(false)
     }
 
     fun hasEntry(entryId: String): Boolean {
-        val node = _projection.value.activeById[entryId] ?: return false
-        return !node.isFolder
+        val db = activeDbOrNull() ?: return false
+        return runCatching {
+            db.readTransaction {
+                val info = loadParentAndKindInDb(db, entryId) ?: return@readTransaction false
+                !info.isFolder && info.isActive && isParentChainReachableInDb(db, info.parentFolderId)
+            }
+        }.getOrDefault(false)
     }
 
     fun nodeOf(nodeOrVirtualId: String): NodeRecord? {
         val key = VirtualVaultLocation.nodeIdOf(nodeOrVirtualId)
             ?: VaultEntry.entryIdOf(nodeOrVirtualId)
             ?: nodeOrVirtualId
-        return _projection.value.activeById[key]
+        val db = activeDbOrNull() ?: return null
+        return runCatching {
+            db.readTransaction {
+                val node = loadActiveNodeInDb(db, key) ?: return@readTransaction null
+                if (!isParentChainReachableInDb(db, node.parentFolderId, initialVisited = if (node.isFolder) node.nodeId else null)) {
+                    return@readTransaction null
+                }
+                node
+            }
+        }.getOrNull()
     }
 
     fun folderOfEntry(entryId: String): String? {
-        val node = _projection.value.activeById[entryId] ?: return null
-        return if (!node.isFolder && node.restoredFileId == null) node.parentFolderId else null
+        val db = activeDbOrNull() ?: return null
+        return runCatching {
+            db.readTransaction {
+                val node = loadActiveNodeInDb(db, entryId) ?: return@readTransaction null
+                if (node.isFolder || node.restoredFileId != null) return@readTransaction null
+                if (!isParentChainReachableInDb(db, node.parentFolderId)) return@readTransaction null
+                node.parentFolderId
+            }
+        }.getOrNull()
     }
 
     fun breadcrumbChainForVirtualFolder(virtualFolderId: String): Pair<String, List<PikoPathBreadcrumb>>? {
         val startId = VirtualVaultLocation.nodeIdOf(virtualFolderId) ?: return null
-        val active = _projection.value.activeById
-        val chain = ArrayDeque<PikoPathBreadcrumb>()
-        var current = active[startId]?.takeIf { it.isFolder } ?: return null
-        val visited = HashSet<String>()
-        while (true) {
-            if (!visited.add(current.nodeId)) return null
-            chain.addFirst(PikoPathBreadcrumb(current.virtualFolderId, current.name))
-            val parent = current.parentFolderId
-            val parentNodeId = VirtualVaultLocation.nodeIdOf(parent) ?: return parent to chain.toList()
-            current = active[parentNodeId]?.takeIf { it.isFolder } ?: return null
-        }
+        val db = activeDbOrNull() ?: return null
+        return runCatching {
+            db.readTransaction {
+                val chain = ArrayDeque<PikoPathBreadcrumb>()
+                var current = loadActiveNodeInDb(db, startId)?.takeIf { it.isFolder } ?: return@readTransaction null
+                val visited = HashSet<String>()
+                while (true) {
+                    if (!visited.add(current.nodeId)) return@readTransaction null
+                    chain.addFirst(PikoPathBreadcrumb(current.virtualFolderId, current.name))
+                    val parent = current.parentFolderId
+                    val parentNodeId = VirtualVaultLocation.nodeIdOf(parent) ?: return@readTransaction (parent to chain.toList())
+                    current = loadActiveNodeInDb(db, parentNodeId)?.takeIf { it.isFolder } ?: return@readTransaction null
+                }
+                @Suppress("UNREACHABLE_CODE")
+                null
+            }
+        }.getOrNull()
     }
 
-    fun coverOf(folderId: String): String? = _projection.value.coverByFolderId[folderId]
+    fun coverOf(folderId: String): String? {
+        val db = activeDbOrNull() ?: return null
+        return runCatching {
+            db.read {
+                db.scalarString("SELECT cover_token FROM vault_folder_stats WHERE folder_id = ?", listOf(folderId))
+                    ?.takeIf { it.isNotEmpty() }
+            }
+        }.getOrNull()
+    }
 
-    fun subtreeUsageOf(folderId: String): Pair<Int, Long>? = _projection.value.subtreeBytesByFolderId[folderId]
+    fun subtreeUsageOf(folderId: String): Pair<Int, Long>? {
+        val db = activeDbOrNull() ?: return null
+        return runCatching {
+            db.read {
+                db.query("SELECT file_count, total_bytes FROM vault_folder_stats WHERE folder_id = ?", listOf(folderId)).use { cursor ->
+                    if (!cursor.next()) return@read null
+                    val count = (cursor.long(0) ?: 0L).toInt()
+                    val bytes = cursor.long(1) ?: 0L
+                    count to bytes
+                }
+            }
+        }.getOrNull()
+    }
+
+    fun childrenOf(parentFolderId: String): List<NodeRecord> {
+        val db = activeDbOrNull() ?: return emptyList()
+        return runCatching {
+            db.readTransaction {
+                if (!isFolderReachableInDb(db, parentFolderId)) return@readTransaction emptyList()
+                loadActiveChildrenInDb(db, parentFolderId)
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    internal fun childrenWithSubtreeUsage(parentFolderId: String): List<Pair<NodeRecord, Pair<Int, Long>?>> {
+        val db = activeDbOrNull() ?: return emptyList()
+        return runCatching {
+            db.readTransaction {
+                if (!isFolderReachableInDb(db, parentFolderId)) return@readTransaction emptyList()
+                val out = ArrayList<Pair<NodeRecord, Pair<Int, Long>?>>()
+                db.query(
+                    """
+                    SELECT n.node_id, n.kind, n.parent_ref, n.name, n.size, n.gcid, n.source, n.meta_json, n.restored_file_id,
+                           n.created_at, n.updated_at, n.updated_clock, n.updated_actor, n.deleted_at, n.deleted_clock, n.deleted_actor,
+                           s.file_count, s.total_bytes
+                    FROM vault_nodes n
+                    LEFT JOIN vault_folder_stats s ON n.kind = 'FOLDER' AND s.folder_id = ('vdir:' || n.node_id)
+                    WHERE n.parent_ref = ? AND n.deleted_at IS NULL
+                    ORDER BY n.created_at ASC, n.node_id ASC
+                    """.trimIndent(),
+                    listOf(toParentRef(parentFolderId)),
+                ).use { cursor ->
+                    while (cursor.next()) {
+                        val node = parseNodeRow(cursor) ?: continue
+                        val usage = if (node.isFolder) {
+                            val c = cursor.long(16)
+                            val b = cursor.long(17)
+                            if (c != null && b != null) c.toInt() to b else null
+                        } else {
+                            null
+                        }
+                        out += node to usage
+                    }
+                }
+                out
+            }
+        }.getOrDefault(emptyList())
+    }
 
     fun virtualFoldersIn(
         parentFolderId: String,
         coverUrlTransform: (String) -> String,
     ): List<FileStat> {
-        val state = _projection.value
-        val children = state.childrenByParent[parentFolderId].orEmpty()
-        return children.asSequence()
-            .filter { it.isFolder }
-            .map { folder ->
-                val rawCover = state.coverByFolderId[folder.virtualFolderId]
-                val thumbUrl = rawCover?.let(coverUrlTransform).orEmpty()
-                folder.toFolderFileStat(thumbUrl)
+        val db = activeDbOrNull() ?: return emptyList()
+        return runCatching {
+            db.readTransaction {
+                if (!isFolderReachableInDb(db, parentFolderId)) return@readTransaction emptyList()
+                val out = ArrayList<FileStat>()
+                db.query(
+                    """
+                    SELECT n.node_id, n.kind, n.parent_ref, n.name, n.size, n.gcid, n.source, n.meta_json, n.restored_file_id,
+                           n.created_at, n.updated_at, n.updated_clock, n.updated_actor, n.deleted_at, n.deleted_clock, n.deleted_actor,
+                           s.cover_token
+                    FROM vault_nodes n
+                    LEFT JOIN vault_folder_stats s ON s.folder_id = ('vdir:' || n.node_id)
+                    WHERE n.parent_ref = ? AND n.deleted_at IS NULL AND n.kind = 'FOLDER'
+                    ORDER BY n.created_at ASC, n.node_id ASC
+                    """.trimIndent(),
+                    listOf(toParentRef(parentFolderId)),
+                ).use { cursor ->
+                    while (cursor.next()) {
+                        val folder = parseNodeRow(cursor) ?: continue
+                        val rawCover = cursor.string(16)?.takeIf { it.isNotEmpty() }
+                        val thumbUrl = rawCover?.let(coverUrlTransform).orEmpty()
+                        out += folder.toFolderFileStat(thumbUrl)
+                    }
+                }
+                out
             }
-            .toList()
+        }.getOrDefault(emptyList())
     }
 
     fun archivedEntriesIn(parentFolderId: String): List<VaultEntry> {
-        val children = _projection.value.childrenByParent[parentFolderId].orEmpty()
-        return children.asSequence()
-            .filter { !it.isFolder && it.restoredFileId == null }
-            .map { it.toVaultEntry() }
-            .toList()
+        val db = activeDbOrNull() ?: return emptyList()
+        return runCatching {
+            db.readTransaction {
+                if (!isFolderReachableInDb(db, parentFolderId)) return@readTransaction emptyList()
+                val out = ArrayList<VaultEntry>()
+                db.query(
+                    """
+                    SELECT node_id, kind, parent_ref, name, size, gcid, source, meta_json, restored_file_id,
+                           created_at, updated_at, updated_clock, updated_actor, deleted_at, deleted_clock, deleted_actor
+                    FROM vault_nodes
+                    WHERE parent_ref = ? AND deleted_at IS NULL AND kind = 'FILE' AND restored_file_id IS NULL
+                    ORDER BY created_at ASC, node_id ASC
+                    """.trimIndent(),
+                    listOf(toParentRef(parentFolderId)),
+                ).use { cursor ->
+                    while (cursor.next()) {
+                        parseNodeRow(cursor)?.toVaultEntry()?.let(out::add)
+                    }
+                }
+                out
+            }
+        }.getOrDefault(emptyList())
     }
 
     fun restoredEntriesIn(parentFolderId: String): List<VaultEntry> {
-        val children = _projection.value.childrenByParent[parentFolderId].orEmpty()
-        return children.asSequence()
-            .filter { !it.isFolder && it.restoredFileId != null }
-            .map { it.toVaultEntry() }
-            .toList()
+        val db = activeDbOrNull() ?: return emptyList()
+        return runCatching {
+            db.readTransaction {
+                if (!isFolderReachableInDb(db, parentFolderId)) return@readTransaction emptyList()
+                val out = ArrayList<VaultEntry>()
+                db.query(
+                    """
+                    SELECT node_id, kind, parent_ref, name, size, gcid, source, meta_json, restored_file_id,
+                           created_at, updated_at, updated_clock, updated_actor, deleted_at, deleted_clock, deleted_actor
+                    FROM vault_nodes
+                    WHERE parent_ref = ? AND deleted_at IS NULL AND kind = 'FILE' AND restored_file_id IS NOT NULL
+                    ORDER BY created_at ASC, node_id ASC
+                    """.trimIndent(),
+                    listOf(toParentRef(parentFolderId)),
+                ).use { cursor ->
+                    while (cursor.next()) {
+                        parseNodeRow(cursor)?.toVaultEntry()?.let(out::add)
+                    }
+                }
+                out
+            }
+        }.getOrDefault(emptyList())
     }
 
     fun browsableChildrenInVirtualFolder(
@@ -447,19 +811,28 @@ class AccountVaultLedger(
         val rootKey = VirtualVaultLocation.nodeIdOf(rootNodeOrVirtualId)
             ?: VaultEntry.entryIdOf(rootNodeOrVirtualId)
             ?: rootNodeOrVirtualId
-        val state = _projection.value
-        val root = state.activeById[rootKey] ?: return emptyList()
-        val out = ArrayList<VaultNodeSnapshot>()
-        val queue = ArrayDeque<NodeRecord>()
-        queue.addLast(root)
-        while (queue.isNotEmpty()) {
-            val node = queue.removeFirst()
-            out += node.toSnapshot()
-            if (node.isFolder) {
-                state.childrenByParent[node.virtualFolderId].orEmpty().forEach(queue::addLast)
+        val db = activeDbOrNull() ?: return emptyList()
+        return runCatching {
+            db.readTransaction {
+                val root = loadActiveNodeInDb(db, rootKey) ?: return@readTransaction emptyList()
+                if (!isParentChainReachableInDb(db, root.parentFolderId, initialVisited = if (root.isFolder) root.nodeId else null)) {
+                    return@readTransaction emptyList()
+                }
+                val out = ArrayList<VaultNodeSnapshot>()
+                val queue = ArrayDeque<NodeRecord>()
+                val seen = HashSet<String>()
+                queue.addLast(root)
+                while (queue.isNotEmpty()) {
+                    val node = queue.removeFirst()
+                    if (!seen.add(node.nodeId)) continue
+                    out += node.toSnapshot()
+                    if (node.isFolder) {
+                        loadActiveChildrenInDb(db, node.virtualFolderId).forEach(queue::addLast)
+                    }
+                }
+                out
             }
-        }
-        return out
+        }.getOrDefault(emptyList())
     }
 
     fun searchLocal(
@@ -472,57 +845,168 @@ class AccountVaultLedger(
     ): List<SearchHit> {
         val clean = query.trim()
         if (clean.isEmpty()) return emptyList()
+        if (_projection.value.activeNodeCount == 0) return emptyList()
+        val db = activeDbOrNull() ?: return emptyList()
         val prepared = prepareCjkQuery(clean)
-        val state = _projection.value
-        if (state.activeById.isEmpty()) return emptyList()
 
-        fun isUnderScope(folderId: String): Boolean {
-            if (parentId.isEmpty()) return true
-            var cur = folderId
-            val seen = HashSet<String>()
-            while (cur.isNotEmpty() && seen.add(cur)) {
-                if (cur == parentId) return true
-                val vNode = VirtualVaultLocation.nodeIdOf(cur)?.let { state.activeById[it] }
-                if (vNode != null) {
-                    cur = vNode.parentFolderId
-                } else {
-                    return isRealDescendantOfScope(cur)
+        return runCatching {
+            db.readTransaction {
+                val reachableMemo = HashMap<String, Boolean>()
+                val scopeMemo = HashMap<String, Boolean>()
+                val breadcrumbMemo = HashMap<String, List<String>>()
+
+                fun isFolderReachableCached(folderId: String): Boolean {
+                    if (!VirtualVaultLocation.isVirtualFolder(folderId)) return true
+                    reachableMemo[folderId]?.let { return it }
+                    val ok = isFolderReachableInDb(db, folderId)
+                    reachableMemo[folderId] = ok
+                    return ok
                 }
-            }
-            return cur == parentId
-        }
 
-        fun displayParentPath(folderId: String): List<String> {
-            val chain = breadcrumbChainForVirtualFolder(folderId)
-            return if (chain != null) {
-                val full = realFolderBreadcrumbs(chain.first) + chain.second.map { it.name }
-                if (VirtualVaultLocation.isVirtualFolder(parentId)) {
-                    val scopeChain = breadcrumbChainForVirtualFolder(parentId)?.second?.size ?: 0
-                    val anchorCount = realFolderBreadcrumbs(chain.first).size
-                    full.drop((anchorCount + scopeChain).coerceAtMost(full.size))
-                } else {
-                    full
+                fun isUnderScope(folderId: String): Boolean {
+                    if (parentId.isEmpty()) return true
+                    scopeMemo[folderId]?.let { return it }
+                    var cur = folderId
+                    val seen = HashSet<String>()
+                    var matched = false
+                    while (cur.isNotEmpty() && seen.add(cur)) {
+                        if (cur == parentId) {
+                            matched = true
+                            break
+                        }
+                        val vNodeId = VirtualVaultLocation.nodeIdOf(cur)
+                        if (vNodeId != null) {
+                            val info = loadParentAndKindInDb(db, vNodeId)?.takeIf { it.isActive && it.isFolder }
+                            if (info != null) {
+                                cur = info.parentFolderId
+                            } else {
+                                matched = false
+                                break
+                            }
+                        } else {
+                            matched = isRealDescendantOfScope(cur)
+                            break
+                        }
+                    }
+                    if (!matched && cur == parentId) matched = true
+                    scopeMemo[folderId] = matched
+                    return matched
                 }
-            } else {
-                realFolderBreadcrumbs(folderId)
-            }
-        }
 
-        val hits = ArrayList<SearchHit>()
-        for (node in state.activeById.values) {
-            if (!node.isFolder && node.restoredFileId != null) continue
-            if (!isUnderScope(node.parentFolderId)) continue
-            if (prepared.score(node.name) == null) continue
-            val stat = if (node.isFolder) {
-                val cover = state.coverByFolderId[node.virtualFolderId]?.let(coverUrlTransform).orEmpty()
-                node.toFolderFileStat(cover)
-            } else {
-                val entry = node.toVaultEntry()
-                entry.toFileStat(node.parentFolderId, starred = vaultStars.isStarred(entry.id))
+                fun virtualBreadcrumbInTx(virtualFolderId: String): Pair<String, List<PikoPathBreadcrumb>>? {
+                    val startId = VirtualVaultLocation.nodeIdOf(virtualFolderId) ?: return null
+                    val chain = ArrayDeque<PikoPathBreadcrumb>()
+                    var current = loadActiveNodeInDb(db, startId)?.takeIf { it.isFolder } ?: return null
+                    val visited = HashSet<String>()
+                    while (true) {
+                        if (!visited.add(current.nodeId)) return null
+                        chain.addFirst(PikoPathBreadcrumb(current.virtualFolderId, current.name))
+                        val parent = current.parentFolderId
+                        val parentNodeId = VirtualVaultLocation.nodeIdOf(parent) ?: return (parent to chain.toList())
+                        current = loadActiveNodeInDb(db, parentNodeId)?.takeIf { it.isFolder } ?: return null
+                    }
+                }
+
+                fun displayParentPath(folderId: String): List<String> =
+                    breadcrumbMemo.getOrPut(folderId) {
+                        val chain = if (VirtualVaultLocation.isVirtualFolder(folderId)) {
+                            virtualBreadcrumbInTx(folderId)
+                        } else {
+                            null
+                        }
+                        if (chain != null) {
+                            val full = realFolderBreadcrumbs(chain.first) + chain.second.map { it.name }
+                            if (VirtualVaultLocation.isVirtualFolder(parentId)) {
+                                val scopeChain = virtualBreadcrumbInTx(parentId)?.second?.size ?: 0
+                                val anchorCount = realFolderBreadcrumbs(chain.first).size
+                                full.drop((anchorCount + scopeChain).coerceAtMost(full.size))
+                            } else {
+                                full
+                            }
+                        } else {
+                            realFolderBreadcrumbs(folderId)
+                        }
+                    }
+
+                // Stream rows directly from SQLite; check name match BEFORE allocating NodeRecord / decoding meta_json.
+                val hits = ArrayList<SearchHit>()
+                db.query(
+                    """
+                    SELECT node_id, kind, parent_ref, name, size, gcid, source, meta_json, restored_file_id,
+                           created_at, updated_at, updated_clock, updated_actor, deleted_at, deleted_clock, deleted_actor
+                    FROM vault_nodes
+                    WHERE deleted_at IS NULL AND (kind = 'FOLDER' OR restored_file_id IS NULL)
+                    ORDER BY created_at ASC, node_id ASC
+                    """.trimIndent(),
+                ).use { cursor ->
+                    while (cursor.next()) {
+                        val name = cursor.string(3) ?: continue
+                        if (prepared.score(name) == null) continue
+                        val parentRef = cursor.string(2) ?: continue
+                        val parentFolderId = fromParentRef(parentRef)
+                        if (!isFolderReachableCached(parentFolderId)) continue
+                        if (!isUnderScope(parentFolderId)) continue
+                        val node = parseNodeRow(cursor) ?: continue
+                        val stat = if (node.isFolder) {
+                            val cover = db.scalarString(
+                                "SELECT cover_token FROM vault_folder_stats WHERE folder_id = ?",
+                                listOf(node.virtualFolderId),
+                            )?.takeIf { it.isNotEmpty() }?.let(coverUrlTransform).orEmpty()
+                            node.toFolderFileStat(cover)
+                        } else {
+                            val entry = node.toVaultEntry()
+                            entry.toFileStat(node.parentFolderId, starred = vaultStars.isStarred(entry.id))
+                        }
+                        hits += SearchHit(stat, displayParentPath(node.parentFolderId))
+                    }
+                }
+                hits
             }
-            hits += SearchHit(stat, displayParentPath(node.parentFolderId))
-        }
-        return hits
+        }.getOrDefault(emptyList())
+    }
+
+    /** Test/diagnostic helper returning all active reachable nodes; avoid calling on huge production datasets. */
+    internal fun activeNodesSnapshot(): Map<String, NodeRecord> {
+        val db = activeDbOrNull() ?: return emptyMap()
+        return runCatching {
+            db.readTransaction {
+                val all = LinkedHashMap<String, NodeRecord>()
+                db.query(
+                    """
+                    SELECT node_id, kind, parent_ref, name, size, gcid, source, meta_json, restored_file_id,
+                           created_at, updated_at, updated_clock, updated_actor, deleted_at, deleted_clock, deleted_actor
+                    FROM vault_nodes
+                    WHERE deleted_at IS NULL
+                    ORDER BY created_at ASC, node_id ASC
+                    """.trimIndent(),
+                ).use { cursor ->
+                    while (cursor.next()) {
+                        val node = parseNodeRow(cursor) ?: continue
+                        all[node.nodeId] = node
+                    }
+                }
+                val reachable = LinkedHashMap<String, NodeRecord>(all.size)
+                for (node in all.values) {
+                    var parent = node.parentFolderId
+                    var ok = true
+                    val seen = HashSet<String>()
+                    while (VirtualVaultLocation.isVirtualFolder(parent)) {
+                        if (!seen.add(parent)) {
+                            ok = false
+                            break
+                        }
+                        val pNode = VirtualVaultLocation.nodeIdOf(parent)?.let { all[it] }
+                        if (pNode == null || !pNode.isFolder) {
+                            ok = false
+                            break
+                        }
+                        parent = pNode.parentFolderId
+                    }
+                    if (ok) reachable[node.nodeId] = node
+                }
+                reachable
+            }
+        }.getOrDefault(emptyMap())
     }
 
     suspend fun importTree(
@@ -541,7 +1025,6 @@ class AccountVaultLedger(
                 ?: return@withPikoLock Result.failure(IllegalStateException("Durable database unavailable for active account"))
             runCatching {
                 val readyItems = items.filter { !it.file.gcid.isNullOrBlank() }
-                val currentState = _projection.value
                 val ops = ArrayList<VaultOp>(readyItems.size + 16)
                 val touchedFolders = LinkedHashSet<String>().apply { add(anchorFolderId) }
 
@@ -549,7 +1032,7 @@ class AccountVaultLedger(
                 val existingChildrenCache = HashMap<String, MutableList<NodeRecord>>()
                 fun childrenOfMutable(folderId: String): MutableList<NodeRecord> =
                     existingChildrenCache.getOrPut(folderId) {
-                        currentState.childrenByParent[folderId].orEmpty().toMutableList()
+                        loadActiveChildrenInDb(db, folderId).toMutableList()
                     }
 
                 fun ensureVirtualSubfolder(parentFolderId: String, name: String): String {
@@ -717,11 +1200,11 @@ class AccountVaultLedger(
                 touched += commitLocalOpsLocked(account, db, ops, nowMs).touchedFolders
                 var prunedFolderSnap: VaultNodeSnapshot? = null
                 if (VirtualVaultLocation.isVirtualFolder(virtualFolderId)) {
-                    val stillHasKids = _projection.value.childrenByParent[virtualFolderId].orEmpty().isNotEmpty()
+                    val stillHasKids = hasActiveChildrenInDb(db, virtualFolderId)
                     if (!stillHasKids) {
                         val vNodeId = VirtualVaultLocation.nodeIdOf(virtualFolderId)
                         if (vNodeId != null) {
-                            prunedFolderSnap = _projection.value.activeById[vNodeId]?.toSnapshot()
+                            prunedFolderSnap = loadActiveNodeInDb(db, vNodeId)?.toSnapshot()
                             touched += commitLocalOpsLocked(
                                 account = account,
                                 db = db,
@@ -739,7 +1222,12 @@ class AccountVaultLedger(
     suspend fun applyRemoteBatches(
         account: String,
         remoteBatches: List<Pair<String, VaultOpBatch>>,
-    ): Result<Set<String>> = withContext(Dispatchers.Default) {
+    ): Result<Set<String>> = applyRemoteBatchesWithStats(account, remoteBatches).map { it.touchedFolders }
+
+    suspend fun applyRemoteBatchesWithStats(
+        account: String,
+        remoteBatches: List<Pair<String, VaultOpBatch>>,
+    ): Result<VaultBatchApplyStats> = withContext(Dispatchers.Default) {
         withPikoLock(lock) {
             val db = store.databaseFor(account)
                 ?: return@withPikoLock Result.failure(IllegalStateException("Durable database unavailable for active account"))
@@ -747,14 +1235,33 @@ class AccountVaultLedger(
                 val existingIds = loadKnownBatchIds(db)
                 val unseen = remoteBatches.filterNot { (_, batch) -> batch.batchId in existingIds }
                 if (unseen.isEmpty() && countUnmaterializedBatches(db) == 0) {
-                    return@runCatching emptySet()
+                    val proj = _projection.value
+                    return@runCatching VaultBatchApplyStats(
+                        insertedCount = 0,
+                        skippedDigestCount = 0,
+                        promotedCount = 0,
+                        pendingUnmaterializedCount = 0,
+                        usedFullReplay = false,
+                        activeNodeCount = proj.activeNodeCount,
+                        touchedFolders = emptySet(),
+                    )
                 }
-                val beforeParents = _projection.value.activeById.mapValues { it.value.parentFolderId }
-                var promotedAny = false
+
+                val prevRealAnchors = _projection.value.realFoldersWithVault
+                var insertedCount = 0
+                var skippedDigestCount = 0
+                lateinit var promoteReport: PromoteReport
                 db.transaction {
                     for ((remoteFileId, batch) in unseen) {
-                        val expectedDigest = computeBatchDigest(batch.actorId, batch.actorSeq, batch.logicalClock, batch.parents, batch.ops)
+                        val expectedDigest = computeBatchDigest(
+                            batch.actorId,
+                            batch.actorSeq,
+                            batch.logicalClock,
+                            batch.parents,
+                            batch.ops,
+                        )
                         if (!expectedDigest.equals(batch.digest, ignoreCase = true)) {
+                            skippedDigestCount++
                             PikoLog.w(LEDGER_TAG, "Skipping remote vault-op batch ${batch.batchId}: digest mismatch")
                             continue
                         }
@@ -766,42 +1273,30 @@ class AccountVaultLedger(
                             syncState = VaultBatchSyncState.SYNCED,
                             materialized = false,
                         )
+                        insertedCount++
                     }
-                    promotedAny = promoteReadyBatchesAndRematerializeInTx(db)
+                    promoteReport = promoteReadyBatchesAndRematerializeInTx(db)
                 }
-                if (promotedAny) {
-                    reloadProjection(account, db)
-                } else {
-                    reloadSyncSummaryOnly(account, db)
-                }
-                if (!promotedAny) return@runCatching emptySet()
-                val afterParents = _projection.value.activeById.mapValues { it.value.parentFolderId }
+
+                publishProjectionLocked(account, db, bumpRevision = promoteReport.promotedAny)
+                val nextProj = _projection.value
                 val touched = LinkedHashSet<String>()
-                for ((nodeId, prevParent) in beforeParents) {
-                    val nextParent = afterParents[nodeId]
-                    if (nextParent != prevParent) {
-                        touched += prevParent
-                        if (nextParent != null) touched += nextParent
+                if (promoteReport.promotedAny) {
+                    touched += promoteReport.touchedFolders
+                    if (promoteReport.usedFullReplay) {
+                        touched += prevRealAnchors
+                        touched += nextProj.realFoldersWithVault
                     }
                 }
-                for ((nodeId, nextParent) in afterParents) {
-                    if (nodeId !in beforeParents) touched += nextParent
-                }
-                unseen.forEach { (_, b) ->
-                    b.ops.forEach { op ->
-                        when (op) {
-                            is VaultOp.UpsertFolder -> touched += op.parentFolderId
-                            is VaultOp.UpsertFile -> touched += op.parentFolderId
-                            is VaultOp.MoveNode -> touched += op.newParentFolderId
-                            is VaultOp.RestoreSnapshot -> op.nodes.forEach { touched += it.parentFolderId }
-                            is VaultOp.RenameNode, is VaultOp.DeleteNode, is VaultOp.MarkRestored -> {
-                                beforeParents[opNodeIdOf(op)]?.let(touched::add)
-                                afterParents[opNodeIdOf(op)]?.let(touched::add)
-                            }
-                        }
-                    }
-                }
-                touched
+                VaultBatchApplyStats(
+                    insertedCount = insertedCount,
+                    skippedDigestCount = skippedDigestCount,
+                    promotedCount = promoteReport.promotedCount,
+                    pendingUnmaterializedCount = nextProj.unmaterializedCount,
+                    usedFullReplay = promoteReport.usedFullReplay,
+                    activeNodeCount = nextProj.activeNodeCount,
+                    touchedFolders = touched,
+                )
             }
         }
     }
@@ -823,7 +1318,49 @@ class AccountVaultLedger(
 
     fun knownBatchIds(account: String): Set<String> = withPikoLock(lock) {
         val db = store.databaseFor(account) ?: return@withPikoLock emptySet()
-        loadKnownBatchIds(db) + (loadCheckpointInTx(db)?.coveredBatchIds.orEmpty())
+        val ids = HashSet<String>(loadKnownBatchIds(db))
+        loadCheckpointMetaInDb(db)?.coveredBatchIds?.let(ids::addAll)
+        ids
+    }
+
+    fun checkpointMeta(account: String): VaultCheckpointMeta? = withPikoLock(lock) {
+        val db = store.databaseFor(account) ?: return@withPikoLock null
+        loadCheckpointMetaInDb(db)
+    }
+
+    fun isRemoteSnapshotApplied(
+        account: String,
+        remoteFileName: String,
+        logicalClock: Long,
+        actorId: String,
+        digestPrefix: String,
+    ): Boolean = withPikoLock(lock) {
+        val db = store.databaseFor(account) ?: return@withPikoLock false
+        if (remoteFileName in loadAppliedSnapshotFilesInDb(db)) return@withPikoLock true
+        val meta = loadCheckpointMetaInDb(db) ?: return@withPikoLock false
+        meta.logicalClock == logicalClock &&
+            meta.actorId == actorId &&
+            meta.digest.startsWith(digestPrefix, ignoreCase = true)
+    }
+
+    fun diagnosticsSnapshot(account: String): VaultLedgerDiagnostics? = withPikoLock(lock) {
+        val db = store.databaseFor(account) ?: return@withPikoLock null
+        val totalBatches = queryCount(db, "SELECT COUNT(*) FROM vault_batches")
+        val syncedBatches = queryCount(db, "SELECT COUNT(*) FROM vault_batches WHERE synced = 1")
+        val unsyncedBatches = queryCount(db, "SELECT COUNT(*) FROM vault_batches WHERE synced = 0 AND materialized = 1")
+        val unmaterializedBatches = countUnmaterializedBatches(db)
+        val coveredCount = loadCheckpointMetaInDb(db)?.coveredBatchIds?.size ?: 0
+        val activeNodeCount = queryCount(db, "SELECT COUNT(*) FROM vault_nodes WHERE deleted_at IS NULL")
+        val activeFolderCount = queryCount(db, "SELECT COUNT(*) FROM vault_nodes WHERE deleted_at IS NULL AND kind = 'FOLDER'")
+        VaultLedgerDiagnostics(
+            totalBatches = totalBatches,
+            syncedBatches = syncedBatches,
+            unsyncedBatches = unsyncedBatches,
+            unmaterializedBatches = unmaterializedBatches,
+            checkpointCoveredCount = coveredCount,
+            activeNodeCount = activeNodeCount,
+            activeFolderCount = activeFolderCount,
+        )
     }
 
     fun markBatchSynced(account: String, batchId: String, remoteFileId: String) = withPikoLock(lock) {
@@ -833,7 +1370,7 @@ class AccountVaultLedger(
                 "UPDATE vault_batches SET synced = ?, remote_file_id = ?, sync_state = ? WHERE batch_id = ?",
                 listOf(1L, remoteFileId, VaultBatchSyncState.SYNCED.wireName, batchId),
             )
-            reloadSyncSummaryOnly(account, db)
+            reloadSyncSummaryOnlyLocked(account, db)
         }.logFailure(LEDGER_TAG, "Failed to mark vault batch synced id=$batchId")
     }
 
@@ -844,7 +1381,7 @@ class AccountVaultLedger(
                 "UPDATE vault_batches SET sync_state = ? WHERE batch_id = ?",
                 listOf(state.wireName, batchId),
             )
-            reloadSyncSummaryOnly(account, db)
+            reloadSyncSummaryOnlyLocked(account, db)
         }.logFailure(LEDGER_TAG, "Failed to update vault batch sync state id=$batchId")
     }
 
@@ -852,46 +1389,46 @@ class AccountVaultLedger(
         account: String,
         minSyncedBatches: Int = 64,
         nowMs: Long = Clock.System.now().toEpochMilliseconds(),
+        maxNodes: Int = Int.MAX_VALUE,
     ): VaultCheckpointSnapshot? = withContext(Dispatchers.Default) {
         withPikoLock(lock) {
             val db = store.databaseFor(account) ?: return@withPikoLock null
             if (countUnmaterializedBatches(db) > 0) return@withPikoLock null
-            val unsynced = readBatchesWhere(db, "WHERE synced = ?", listOf(0L))
-            if (unsynced.isNotEmpty()) return@withPikoLock null
-            val materialized = readBatchesWhere(db, "WHERE materialized = ?", listOf(1L))
-            if (materialized.size < minSyncedBatches) return@withPikoLock null
-            val existingCheckpoint = loadCheckpointInTx(db)
+            if (queryCount(db, "SELECT COUNT(*) FROM vault_batches WHERE synced = 0") > 0) return@withPikoLock null
+            val materializedMeta = readBatchMetaWhere(db, "WHERE materialized = 1", emptyList())
+            if (materializedMeta.size < minSyncedBatches) return@withPikoLock null
+            val totalNodeCount = queryCount(db, "SELECT COUNT(*) FROM vault_nodes")
+            if (totalNodeCount > maxNodes) {
+                PikoLog.i(
+                    LEDGER_TAG,
+                    "Skipping in-memory checkpoint snapshot export: nodeCount=$totalNodeCount exceeds safe limit $maxNodes",
+                )
+                return@withPikoLock null
+            }
+
+            val existingCheckpoint = loadCheckpointMetaInDb(db)
             val covered = LinkedHashSet<String>().apply {
                 existingCheckpoint?.coveredBatchIds?.let(::addAll)
-                materialized.forEach { add(it.batch.batchId) }
+                materializedMeta.forEach { add(it.batchId) }
             }.toList()
             val leaves = currentLeafBatchIdsInTx(db)
             val maxClock = maxOf(
                 existingCheckpoint?.logicalClock ?: 0L,
-                materialized.maxOfOrNull { it.batch.logicalClock } ?: 0L,
+                materializedMeta.maxOfOrNull { it.logicalClock } ?: 0L,
             )
             val actorId = store.actorIdFor(account).orEmpty().ifBlank { "checkpoint" }
-            val allNodes = loadAllNodesFromDb(db).values.map { n ->
-                VaultCheckpointNode(
-                    nodeId = n.nodeId,
-                    isFolder = n.isFolder,
-                    parentFolderId = n.parentFolderId,
-                    name = n.name,
-                    size = n.size,
-                    gcid = n.gcid,
-                    source = n.source,
-                    meta = n.meta,
-                    restoredFileId = n.restoredFileId,
-                    createdAt = n.createdAt,
-                    updatedAt = n.updatedAt,
-                    updatedClock = n.updatedClock,
-                    updatedActor = n.updatedActor,
-                    deletedAt = n.deletedAt,
-                    deletedClock = n.deletedClock,
-                    deletedActor = n.deletedActor,
-                )
+            val digest = computeCheckpointDigestFromTableInTx(
+                db = db,
+                tableName = "vault_nodes",
+                logicalClock = maxClock,
+                actorId = actorId,
+                coveredBatchIds = covered,
+                leafBatchIds = leaves,
+            )
+            val allNodes = ArrayList<VaultCheckpointNode>(totalNodeCount)
+            forEachCheckpointNodeInTableOrdered(db, "vault_nodes") { node ->
+                allNodes += node
             }
-            val digest = computeSnapshotDigest(maxClock, actorId, covered, leaves, allNodes)
             VaultCheckpointSnapshot(
                 schema = 1,
                 logicalClock = maxClock,
@@ -908,6 +1445,7 @@ class AccountVaultLedger(
     suspend fun applyCheckpointSnapshot(
         account: String,
         snapshot: VaultCheckpointSnapshot,
+        remoteFileName: String? = null,
     ): Result<Set<String>> = withContext(Dispatchers.Default) {
         withPikoLock(lock) {
             val db = store.databaseFor(account)
@@ -921,56 +1459,165 @@ class AccountVaultLedger(
                     snapshot.nodes,
                 )
                 require(expected.equals(snapshot.digest, ignoreCase = true)) { "Invalid vault checkpoint digest" }
-                val currentCheckpoint = loadCheckpointInTx(db)
-                if (currentCheckpoint != null &&
-                    snapshot.coveredBatchIds.all { it in currentCheckpoint.coveredBatchIds }
+                val currentMeta = loadCheckpointMetaInDb(db)
+                if (currentMeta != null &&
+                    snapshot.coveredBatchIds.all { it in currentMeta.coveredBatchIds.toHashSet() }
                 ) {
+                    if (remoteFileName != null) {
+                        db.transaction { recordAppliedSnapshotFileInTx(db, remoteFileName) }
+                    }
                     return@runCatching emptySet()
                 }
-                val beforeParents = _projection.value.activeById.mapValues { it.value.parentFolderId }
+                val prevRealAnchors = _projection.value.realFoldersWithVault
+                val incomingMeta = VaultCheckpointMeta(
+                    schema = snapshot.schema,
+                    logicalClock = snapshot.logicalClock,
+                    actorId = snapshot.actorId,
+                    createdAt = snapshot.createdAt,
+                    coveredBatchIds = snapshot.coveredBatchIds,
+                    leafBatchIds = snapshot.leafBatchIds,
+                    digest = snapshot.digest,
+                )
+                lateinit var promoteReport: PromoteReport
                 db.transaction {
-                    val chosenSnapshot = when {
-                        currentCheckpoint == null -> snapshot
-                        currentCheckpoint.coveredBatchIds.all { it in snapshot.coveredBatchIds } -> snapshot
-                        snapshot.coveredBatchIds.all { it in currentCheckpoint.coveredBatchIds } -> currentCheckpoint
-                        else -> mergeParallelCheckpoints(currentCheckpoint, snapshot)
+                    db.execute("DELETE FROM vault_checkpoint_staging")
+                    for (node in snapshot.nodes) {
+                        upsertCheckpointNodeInTx(db, "vault_checkpoint_staging", node)
                     }
-                    db.execute(
-                        "INSERT OR REPLACE INTO vault_checkpoint(id, snapshot_json) VALUES (1, ?)",
-                        listOf(encodeSnapshot(chosenSnapshot)),
-                    )
-                    val coveredSet = chosenSnapshot.coveredBatchIds.toHashSet()
-                    val leafSet = chosenSnapshot.leafBatchIds.toHashSet()
-                    // Prune historical synced batches already subsumed by the checkpoint (retaining leaf frontier)
-                    for (cid in coveredSet) {
-                        if (cid !in leafSet) {
-                            db.execute("DELETE FROM vault_batches WHERE batch_id = ? AND synced = 1", listOf(cid))
-                        }
-                    }
-                    promoteReadyBatchesAndRematerializeInTx(db, forceRematerialize = true)
+                    promoteReport = commitStagedCheckpointInTx(db, currentMeta, incomingMeta, remoteFileName)
                 }
-                reloadProjection(account, db)
-                val afterParents = _projection.value.activeById.mapValues { it.value.parentFolderId }
+                publishProjectionLocked(account, db, bumpRevision = true)
                 val touched = LinkedHashSet<String>()
-                for ((id, parent) in afterParents) {
-                    val prevParent = beforeParents[id]
-                    if (prevParent == null || prevParent != parent) {
-                        touched += parent
-                        if (prevParent != null) touched += prevParent
-                    }
-                }
-                for ((id, prevParent) in beforeParents) {
-                    if (id !in afterParents) touched += prevParent
-                }
+                touched += prevRealAnchors
+                touched += _projection.value.realFoldersWithVault
+                touched += promoteReport.touchedFolders
                 touched
             }
         }
     }
 
-    private fun mergeParallelCheckpoints(
-        a: VaultCheckpointSnapshot,
-        b: VaultCheckpointSnapshot,
-    ): VaultCheckpointSnapshot {
+    /**
+     * Streams a raw UTF-8 JSON checkpoint snapshot directly into SQLite staging, verifies its
+     * [PikPakHash] digest streamingly without allocating full-file strings or node lists in heap,
+     * merges/applies it in SQLite, and refreshes lightweight projections.
+     */
+    suspend fun applyCheckpointSnapshotBytes(
+        account: String,
+        rawBytes: ByteArray,
+        remoteFileName: String? = null,
+    ): Result<VaultSnapshotApplyStats> = withContext(Dispatchers.Default) {
+        withPikoLock(lock) {
+            val db = store.databaseFor(account)
+                ?: return@withPikoLock Result.failure(IllegalStateException("Durable database unavailable for active account"))
+            runCatching {
+                val prevRealAnchors = _projection.value.realFoldersWithVault
+                var parsedHeader: ParsedCheckpointHeader? = null
+                var skippedAsCovered = false
+                var promoteReport = PromoteReport(promotedAny = false, promotedCount = 0, usedFullReplay = false, touchedFolders = emptySet())
+
+                db.transaction {
+                    db.execute("DELETE FROM vault_checkpoint_staging")
+                    val header = VaultSnapshotStreaming.parseSnapshotBytes(rawBytes) { node ->
+                        upsertCheckpointNodeInTx(db, "vault_checkpoint_staging", node)
+                    } ?: error("Malformed vault checkpoint snapshot")
+                    parsedHeader = header
+
+                    val expectedDigest = computeCheckpointDigestFromTableInTx(
+                        db = db,
+                        tableName = "vault_checkpoint_staging",
+                        logicalClock = header.logicalClock,
+                        actorId = header.actorId,
+                        coveredBatchIds = header.coveredBatchIds,
+                        leafBatchIds = header.leafBatchIds,
+                    )
+                    require(expectedDigest.equals(header.digest, ignoreCase = true)) {
+                        "Invalid vault checkpoint digest"
+                    }
+
+                    val currentMeta = loadCheckpointMetaInDb(db)
+                    val currentCovered = currentMeta?.coveredBatchIds?.toHashSet().orEmpty()
+                    if (currentMeta != null && header.coveredBatchIds.all { it in currentCovered }) {
+                        skippedAsCovered = true
+                        db.execute("DELETE FROM vault_checkpoint_staging")
+                        if (remoteFileName != null) {
+                            recordAppliedSnapshotFileInTx(db, remoteFileName)
+                        }
+                        return@transaction
+                    }
+
+                    val incomingMeta = VaultCheckpointMeta(
+                        schema = header.schema,
+                        logicalClock = header.logicalClock,
+                        actorId = header.actorId,
+                        createdAt = header.createdAt,
+                        coveredBatchIds = header.coveredBatchIds,
+                        leafBatchIds = header.leafBatchIds,
+                        digest = header.digest,
+                    )
+                    promoteReport = commitStagedCheckpointInTx(db, currentMeta, incomingMeta, remoteFileName)
+                }
+
+                if (!skippedAsCovered) {
+                    publishProjectionLocked(account, db, bumpRevision = true)
+                }
+                val nextProj = _projection.value
+                val touched = LinkedHashSet<String>()
+                if (!skippedAsCovered) {
+                    touched += prevRealAnchors
+                    touched += nextProj.realFoldersWithVault
+                    touched += promoteReport.touchedFolders
+                }
+                VaultSnapshotApplyStats(
+                    applied = !skippedAsCovered,
+                    skippedAsCovered = skippedAsCovered,
+                    nodeCount = parsedHeader?.nodeCount ?: 0,
+                    promotedCount = promoteReport.promotedCount,
+                    pendingUnmaterializedCount = nextProj.unmaterializedCount,
+                    activeNodeCount = nextProj.activeNodeCount,
+                    touchedFolders = touched,
+                )
+            }
+        }
+    }
+
+    private fun commitStagedCheckpointInTx(
+        db: PikoTreeDatabase,
+        currentMeta: VaultCheckpointMeta?,
+        incomingMeta: VaultCheckpointMeta,
+        remoteFileName: String?,
+    ): PromoteReport {
+        val currentCovered = currentMeta?.coveredBatchIds?.toHashSet().orEmpty()
+        val incomingCovered = incomingMeta.coveredBatchIds.toHashSet()
+        val chosenMeta = when {
+            currentMeta == null || currentMeta.coveredBatchIds.all { it in incomingCovered } -> {
+                db.execute("DELETE FROM vault_checkpoint_nodes")
+                db.execute("INSERT INTO vault_checkpoint_nodes SELECT * FROM vault_checkpoint_staging")
+                incomingMeta
+            }
+            incomingMeta.coveredBatchIds.all { it in currentCovered } -> currentMeta
+            else -> mergeStagedCheckpointInTx(db, currentMeta, incomingMeta)
+        }
+        db.execute("DELETE FROM vault_checkpoint_staging")
+        writeCheckpointMetaInTx(db, chosenMeta)
+        db.execute("DELETE FROM vault_checkpoint")
+        if (remoteFileName != null) {
+            recordAppliedSnapshotFileInTx(db, remoteFileName)
+        }
+
+        val leafSet = chosenMeta.leafBatchIds.toHashSet()
+        for (cid in chosenMeta.coveredBatchIds) {
+            if (cid !in leafSet) {
+                db.execute("DELETE FROM vault_batches WHERE batch_id = ? AND synced = 1", listOf(cid))
+            }
+        }
+        return promoteReadyBatchesAndRematerializeInTx(db, forceRematerialize = true)
+    }
+
+    private fun mergeStagedCheckpointInTx(
+        db: PikoTreeDatabase,
+        a: VaultCheckpointMeta,
+        b: VaultCheckpointMeta,
+    ): VaultCheckpointMeta {
         val mergedCovered = LinkedHashSet<String>().apply {
             addAll(a.coveredBatchIds)
             addAll(b.coveredBatchIds)
@@ -979,56 +1626,74 @@ class AccountVaultLedger(
             addAll(a.leafBatchIds)
             addAll(b.leafBatchIds)
         }.toList()
-        val byId = LinkedHashMap<String, VaultCheckpointNode>(a.nodes.size + b.nodes.size)
-        for (node in a.nodes) {
-            byId[node.nodeId] = node
-        }
-        for (incoming in b.nodes) {
-            val existing = byId[incoming.nodeId]
-            byId[incoming.nodeId] = if (existing == null) {
-                incoming
-            } else {
-                val winner = if (compareStamp(incoming.updatedClock, incoming.updatedActor, existing.updatedClock, existing.updatedActor) >= 0) {
+
+        // Stream incoming staged nodes and merge conflict-free into vault_checkpoint_nodes.
+        db.query(
+            """
+            SELECT node_id, kind, parent_ref, name, size, gcid, source, meta_json, restored_file_id,
+                   created_at, updated_at, updated_clock, updated_actor, deleted_at, deleted_clock, deleted_actor
+            FROM vault_checkpoint_staging
+            """.trimIndent(),
+        ).use { cursor ->
+            while (cursor.next()) {
+                val incoming = parseCheckpointNodeRow(cursor) ?: continue
+                val existing = loadCheckpointNodeInTx(db, "vault_checkpoint_nodes", incoming.nodeId)
+                val resolved = if (existing == null) {
                     incoming
                 } else {
-                    existing
+                    val winner = if (compareStamp(incoming.updatedClock, incoming.updatedActor, existing.updatedClock, existing.updatedActor) >= 0) {
+                        incoming
+                    } else {
+                        existing
+                    }
+                    val delWinner = if (compareStamp(
+                            incoming.deletedClock ?: 0L,
+                            incoming.deletedActor.orEmpty(),
+                            existing.deletedClock ?: 0L,
+                            existing.deletedActor.orEmpty(),
+                        ) >= 0
+                    ) {
+                        incoming
+                    } else {
+                        existing
+                    }
+                    winner.copy(
+                        createdAt = minOf(existing.createdAt, incoming.createdAt),
+                        deletedAt = delWinner.deletedAt,
+                        deletedClock = delWinner.deletedClock,
+                        deletedActor = delWinner.deletedActor,
+                    )
                 }
-                val delWinner = if (compareStamp(
-                        incoming.deletedClock ?: 0L,
-                        incoming.deletedActor.orEmpty(),
-                        existing.deletedClock ?: 0L,
-                        existing.deletedActor.orEmpty(),
-                    ) >= 0
-                ) {
-                    incoming
-                } else {
-                    existing
-                }
-                winner.copy(
-                    createdAt = minOf(existing.createdAt, incoming.createdAt),
-                    deletedAt = delWinner.deletedAt,
-                    deletedClock = delWinner.deletedClock,
-                    deletedActor = delWinner.deletedActor,
-                )
+                upsertCheckpointNodeInTx(db, "vault_checkpoint_nodes", resolved)
             }
         }
-        val mergedNodes = byId.values.toList()
+
         val newerMeta = if (compareStamp(b.logicalClock, b.actorId, a.logicalClock, a.actorId) >= 0) b else a
         val maxClock = maxOf(a.logicalClock, b.logicalClock)
-        val digest = computeSnapshotDigest(maxClock, newerMeta.actorId, mergedCovered, mergedLeaves, mergedNodes)
-        return VaultCheckpointSnapshot(
+        val digest = computeCheckpointDigestFromTableInTx(
+            db = db,
+            tableName = "vault_checkpoint_nodes",
+            logicalClock = maxClock,
+            actorId = newerMeta.actorId,
+            coveredBatchIds = mergedCovered,
+            leafBatchIds = mergedLeaves,
+        )
+        return VaultCheckpointMeta(
             schema = maxOf(a.schema, b.schema),
             logicalClock = maxClock,
             actorId = newerMeta.actorId,
             createdAt = maxOf(a.createdAt, b.createdAt),
             coveredBatchIds = mergedCovered,
             leafBatchIds = mergedLeaves,
-            nodes = mergedNodes,
             digest = digest,
         )
     }
 
-    fun retireCoveredSyncedBatches(account: String, snapshot: VaultCheckpointSnapshot) = withPikoLock(lock) {
+    fun retireCoveredSyncedBatches(
+        account: String,
+        snapshot: VaultCheckpointSnapshot,
+        remoteFileName: String? = null,
+    ) = withPikoLock(lock) {
         val db = store.databaseFor(account) ?: return@withPikoLock
         runCatching {
             val expected = computeSnapshotDigest(
@@ -1040,10 +1705,26 @@ class AccountVaultLedger(
             )
             if (!expected.equals(snapshot.digest, ignoreCase = true)) return@runCatching
             db.transaction {
-                db.execute(
-                    "INSERT OR REPLACE INTO vault_checkpoint(id, snapshot_json) VALUES (1, ?)",
-                    listOf(encodeSnapshot(snapshot)),
+                db.execute("DELETE FROM vault_checkpoint_nodes")
+                for (node in snapshot.nodes) {
+                    upsertCheckpointNodeInTx(db, "vault_checkpoint_nodes", node)
+                }
+                writeCheckpointMetaInTx(
+                    db,
+                    VaultCheckpointMeta(
+                        schema = snapshot.schema,
+                        logicalClock = snapshot.logicalClock,
+                        actorId = snapshot.actorId,
+                        createdAt = snapshot.createdAt,
+                        coveredBatchIds = snapshot.coveredBatchIds,
+                        leafBatchIds = snapshot.leafBatchIds,
+                        digest = snapshot.digest,
+                    ),
                 )
+                db.execute("DELETE FROM vault_checkpoint")
+                if (remoteFileName != null) {
+                    recordAppliedSnapshotFileInTx(db, remoteFileName)
+                }
                 val leafSet = snapshot.leafBatchIds.toHashSet()
                 for (cid in snapshot.coveredBatchIds) {
                     if (cid !in leafSet) {
@@ -1051,7 +1732,7 @@ class AccountVaultLedger(
                     }
                 }
             }
-            reloadSyncSummaryOnly(account, db)
+            reloadSyncSummaryOnlyLocked(account, db)
         }.logFailure(LEDGER_TAG, "Failed to record local vault checkpoint")
     }
 
@@ -1063,11 +1744,9 @@ class AccountVaultLedger(
     ): LocalOpsReport {
         val (actorId, actorSeq) = store.nextActorStamp(account)
             ?: error("Unable to allocate actor sequence for vault ledger")
-        val prevProjection = _projection.value
-        var batchResult: VaultOpBatch? = null
         var stepReport: StepApplyReport? = null
         db.transaction {
-            val checkpointClock = loadCheckpointInTx(db)?.logicalClock ?: 0L
+            val checkpointClock = loadCheckpointMetaInDb(db)?.logicalClock ?: 0L
             val maxBatchClock = db.query("SELECT MAX(logical_clock) FROM vault_batches").use { cursor ->
                 if (cursor.next()) cursor.long(0) ?: 0L else 0L
             }
@@ -1094,16 +1773,16 @@ class AccountVaultLedger(
                 syncState = VaultBatchSyncState.PENDING,
                 materialized = true,
             )
-            stepReport = applyBatchIncrementallyInTx(db, created)
-            batchResult = created
+            val report = applyOpsInTx(db, created.logicalClock, created.actorId, created.ops)
+            if (report.requiresFullStatsRebuild) {
+                recomputeAllFolderStatsInTx(db)
+            } else {
+                recomputeFolderStatsForDirtyInTx(db, report.dirtyParentFolders)
+            }
+            stepReport = report
         }
         val report = requireNotNull(stepReport)
-        requireNotNull(batchResult)
-        if (prevProjection.account == account && !report.requiresFullProjectionRebuild) {
-            applyIncrementalProjectionLocked(account, db, prevProjection, report)
-        } else {
-            reloadProjection(account, db)
-        }
+        publishProjectionLocked(account, db, bumpRevision = true)
         _localBatchSignal.tryEmit(account)
         return LocalOpsReport(
             touchedFolders = report.touchedFolders,
@@ -1114,25 +1793,29 @@ class AccountVaultLedger(
     private data class StepApplyReport(
         val touchedFolders: Set<String>,
         val skippedMoveIds: Set<String>,
-        val updatedActiveNodes: Map<String, NodeRecord?>,
         val dirtyParentFolders: Set<String>,
-        val requiresFullProjectionRebuild: Boolean,
+        val requiresFullStatsRebuild: Boolean,
     )
 
-    private fun applyBatchIncrementallyInTx(db: PikoTreeDatabase, batch: VaultOpBatch): StepApplyReport {
+    private fun applyOpsInTx(
+        db: PikoTreeDatabase,
+        clock: Long,
+        actor: String,
+        ops: List<VaultOp>,
+    ): StepApplyReport {
         val touched = LinkedHashSet<String>()
         val skippedMoves = LinkedHashSet<String>()
-        val updatedActive = LinkedHashMap<String, NodeRecord?>()
         val dirtyParents = LinkedHashSet<String>()
-        var needsFullRebuild = false
-        val clock = batch.logicalClock
-        val actor = batch.actorId
+        var needsFullStatsRebuild = false
 
-        for (op in batch.ops) {
+        for (op in ops) {
             when (op) {
                 is VaultOp.UpsertFolder -> {
                     val existing = loadNodeInTx(db, op.nodeId)
-                    if (existing != null) dirtyParents += existing.parentFolderId
+                    if (existing != null) {
+                        dirtyParents += existing.parentFolderId
+                        touched += existing.parentFolderId
+                    }
                     val record = NodeRecord(
                         nodeId = op.nodeId,
                         isFolder = true,
@@ -1152,14 +1835,16 @@ class AccountVaultLedger(
                         deletedActor = null,
                     )
                     upsertNodeRowInTx(db, record)
-                    updatedActive[record.nodeId] = record
                     dirtyParents += op.parentFolderId
                     dirtyParents += record.virtualFolderId
                     touched += op.parentFolderId
                 }
                 is VaultOp.UpsertFile -> {
                     val existing = loadNodeInTx(db, op.nodeId)
-                    if (existing != null) dirtyParents += existing.parentFolderId
+                    if (existing != null) {
+                        dirtyParents += existing.parentFolderId
+                        touched += existing.parentFolderId
+                    }
                     val record = NodeRecord(
                         nodeId = op.nodeId,
                         isFolder = false,
@@ -1179,7 +1864,6 @@ class AccountVaultLedger(
                         deletedActor = null,
                     )
                     upsertNodeRowInTx(db, record)
-                    updatedActive[record.nodeId] = record
                     dirtyParents += op.parentFolderId
                     touched += op.parentFolderId
                 }
@@ -1193,7 +1877,6 @@ class AccountVaultLedger(
                         updatedActor = actor,
                     )
                     upsertNodeRowInTx(db, record)
-                    updatedActive[record.nodeId] = record
                     dirtyParents += existing.parentFolderId
                     touched += existing.parentFolderId
                 }
@@ -1222,31 +1905,29 @@ class AccountVaultLedger(
                         updatedActor = actor,
                     )
                     upsertNodeRowInTx(db, record)
-                    updatedActive[record.nodeId] = record
                     dirtyParents += existing.parentFolderId
                     dirtyParents += op.newParentFolderId
                     touched += existing.parentFolderId
                     touched += op.newParentFolderId
-                    if (existing.isFolder) needsFullRebuild = true
+                    if (existing.isFolder) needsFullStatsRebuild = true
                 }
                 is VaultOp.DeleteNode -> {
                     val targets = collectSubtreeIdsInTx(db, op.nodeId)
                     for (targetId in targets) {
                         val existing = loadNodeInTx(db, targetId) ?: continue
-                        if (existing.isFolder) needsFullRebuild = true
+                        if (existing.isFolder) needsFullStatsRebuild = true
                         val tombstoned = existing.copy(
                             deletedAt = op.deletedAt,
                             deletedClock = clock,
                             deletedActor = actor,
                         )
                         upsertNodeRowInTx(db, tombstoned)
-                        updatedActive[targetId] = null
                         dirtyParents += existing.parentFolderId
                         touched += existing.parentFolderId
                     }
                 }
                 is VaultOp.RestoreSnapshot -> {
-                    needsFullRebuild = true
+                    needsFullStatsRebuild = true
                     for (snap in op.nodes) {
                         val existing = loadNodeInTx(db, snap.nodeId)
                         val record = if (existing == null) {
@@ -1284,7 +1965,6 @@ class AccountVaultLedger(
                             existing
                         }
                         upsertNodeRowInTx(db, record)
-                        updatedActive[record.nodeId] = record
                         dirtyParents += record.parentFolderId
                         touched += record.parentFolderId
                     }
@@ -1299,267 +1979,399 @@ class AccountVaultLedger(
                         updatedActor = actor,
                     )
                     upsertNodeRowInTx(db, record)
-                    updatedActive[record.nodeId] = record
                     dirtyParents += existing.parentFolderId
                     touched += existing.parentFolderId
                 }
             }
         }
-        return StepApplyReport(touched, skippedMoves, updatedActive, dirtyParents, needsFullRebuild)
+        return StepApplyReport(touched, skippedMoves, dirtyParents, needsFullStatsRebuild)
     }
 
+    /**
+     * Promotes causally ready batches using metadata only (never loading all `ops_json` into heap).
+     *
+     * - **Fast incremental path**: when `!forceRematerialize` and every newly promoted batch sorts
+     *   strictly after every previously materialized uncovered batch in canonical order, streams only
+     *   the newly promoted batches one-by-one into `vault_nodes` and incrementally updates affected
+     *   `vault_folder_stats`.
+     * - **Streaming full replay path**: when an out-of-order concurrent branch arrives earlier in
+     *   canonical order or `forceRematerialize == true`, resets `vault_nodes` from
+     *   `vault_checkpoint_nodes` in SQL and streams all ready uncovered batches one-by-one directly
+     *   against SQLite, keeping peak heap bounded to a single batch.
+     */
     private fun promoteReadyBatchesAndRematerializeInTx(
         db: PikoTreeDatabase,
         forceRematerialize: Boolean = false,
-    ): Boolean {
-        val checkpoint = loadCheckpointInTx(db)
-        val allStored = readBatchesWhere(db, "", emptyList())
-        val materializedIds = HashSet<String>().apply {
-            checkpoint?.coveredBatchIds?.let(::addAll)
-            allStored.filter { it.materialized }.forEach { add(it.batch.batchId) }
+    ): PromoteReport {
+        val checkpointMeta = loadCheckpointMetaInDb(db)
+        val coveredByCheckpoint = checkpointMeta?.coveredBatchIds?.toHashSet().orEmpty()
+        val allMeta = readBatchMetaWhere(db, "", emptyList())
+        val materializedIds = HashSet<String>(coveredByCheckpoint.size + allMeta.size).apply {
+            addAll(coveredByCheckpoint)
+            allMeta.forEach { if (it.materialized) add(it.batchId) }
         }
-        val newlyPromoted = ArrayList<String>()
+
+        val newlyPromoted = ArrayList<BatchMeta>()
         var progress = true
         while (progress) {
             progress = false
-            for (stored in allStored) {
-                if (stored.batch.batchId in materializedIds) continue
-                if (stored.batch.parents.all { it in materializedIds }) {
-                    materializedIds += stored.batch.batchId
-                    newlyPromoted += stored.batch.batchId
+            for (meta in allMeta) {
+                if (meta.batchId in materializedIds) continue
+                if (meta.parents.all { it in materializedIds }) {
+                    materializedIds += meta.batchId
+                    newlyPromoted += meta
                     progress = true
                 }
             }
         }
-        if (newlyPromoted.isEmpty() && !forceRematerialize) return false
-        for (id in newlyPromoted) {
-            db.execute("UPDATE vault_batches SET materialized = 1 WHERE batch_id = ?", listOf(id))
+        if (newlyPromoted.isEmpty() && !forceRematerialize) {
+            return PromoteReport(promotedAny = false, promotedCount = 0, usedFullReplay = false, touchedFolders = emptySet())
+        }
+        for (meta in newlyPromoted) {
+            db.execute("UPDATE vault_batches SET materialized = 1 WHERE batch_id = ?", listOf(meta.batchId))
         }
 
-        val readyBatches = allStored
-            .filter { it.batch.batchId in materializedIds }
-            .map { (it.remoteFileId.orEmpty()) to it.batch }
-        val canonicalBatches = sortTopologically(readyBatches).map { it.second }
-        val nodesById = LinkedHashMap<String, NodeRecord>()
-        val childrenIndex = HashMap<String, LinkedHashSet<String>>()
+        val prevMaterializedUncovered = allMeta.filter { it.materialized && it.batchId !in coveredByCheckpoint }
+        val newUncovered = newlyPromoted.filter { it.batchId !in coveredByCheckpoint }
+        val maxPrevOrder = prevMaterializedUncovered.maxWithOrNull(BATCH_META_ORDER)
+        val minNewOrder = newUncovered.minWithOrNull(BATCH_META_ORDER)
+        val canApplyIncrementally = !forceRematerialize && (
+            maxPrevOrder == null ||
+                minNewOrder == null ||
+                BATCH_META_ORDER.compare(minNewOrder, maxPrevOrder) > 0
+            )
 
-        fun putMemNode(record: NodeRecord) {
-            val prev = nodesById.put(record.nodeId, record)
-            if (prev != null && prev.parentFolderId != record.parentFolderId) {
-                childrenIndex[prev.parentFolderId]?.remove(record.nodeId)
+        if (canApplyIncrementally) {
+            val orderedNew = sortBatchMetaTopologically(newUncovered)
+            val touched = LinkedHashSet<String>()
+            val dirtyParents = LinkedHashSet<String>()
+            var needsFullStats = false
+            for (meta in orderedNew) {
+                val ops = loadBatchOpsInTx(db, meta.batchId) ?: continue
+                if (ops.isEmpty()) continue
+                val report = applyOpsInTx(db, meta.logicalClock, meta.actorId, ops)
+                touched += report.touchedFolders
+                dirtyParents += report.dirtyParentFolders
+                if (report.requiresFullStatsRebuild) needsFullStats = true
             }
-            childrenIndex.getOrPut(record.parentFolderId) { LinkedHashSet() } += record.nodeId
-        }
-
-        checkpoint?.nodes?.forEach { snap ->
-            putMemNode(
-                NodeRecord(
-                    nodeId = snap.nodeId,
-                    isFolder = snap.isFolder,
-                    parentFolderId = snap.parentFolderId,
-                    name = snap.name,
-                    size = snap.size,
-                    gcid = snap.gcid,
-                    source = snap.source,
-                    meta = snap.meta,
-                    restoredFileId = snap.restoredFileId,
-                    createdAt = snap.createdAt,
-                    updatedAt = snap.updatedAt,
-                    updatedClock = snap.updatedClock,
-                    updatedActor = snap.updatedActor,
-                    deletedAt = snap.deletedAt,
-                    deletedClock = snap.deletedClock,
-                    deletedActor = snap.deletedActor,
-                ),
+            if (needsFullStats) {
+                recomputeAllFolderStatsInTx(db)
+            } else if (dirtyParents.isNotEmpty()) {
+                recomputeFolderStatsForDirtyInTx(db, dirtyParents)
+            }
+            return PromoteReport(
+                promotedAny = true,
+                promotedCount = newlyPromoted.size,
+                usedFullReplay = false,
+                touchedFolders = touched,
             )
         }
 
-        fun createsCycleInMem(movingFolderNodeId: String, newParentFolderId: String): Boolean {
-            var cur = VirtualVaultLocation.nodeIdOf(newParentFolderId) ?: return false
-            val visited = HashSet<String>()
-            while (visited.add(cur)) {
-                if (cur == movingFolderNodeId) return true
-                val parentNode = nodesById[cur] ?: return false
-                if (!parentNode.isActive) return true
-                cur = VirtualVaultLocation.nodeIdOf(parentNode.parentFolderId) ?: return false
-            }
-            return true
-        }
-
-        fun collectSubtreeInMem(rootNodeId: String): List<String> {
-            val out = ArrayList<String>()
-            val queue = ArrayDeque<String>()
-            queue.addLast(rootNodeId)
-            val seen = HashSet<String>()
-            while (queue.isNotEmpty()) {
-                val id = queue.removeFirst()
-                if (!seen.add(id)) continue
-                val n = nodesById[id] ?: continue
-                out += id
-                if (n.isFolder) {
-                    childrenIndex[n.virtualFolderId]?.forEach(queue::addLast)
-                }
-            }
-            return out
-        }
-
-        val coveredByCheckpoint = checkpoint?.coveredBatchIds?.toHashSet().orEmpty()
-        for (batch in canonicalBatches) {
-            if (batch.batchId in coveredByCheckpoint && batch.ops.isEmpty()) continue
-            if (batch.batchId in coveredByCheckpoint) continue
-            val clock = batch.logicalClock
-            val actor = batch.actorId
-            for (op in batch.ops) {
-                when (op) {
-                    is VaultOp.UpsertFolder -> {
-                        val existing = nodesById[op.nodeId]
-                        putMemNode(
-                            NodeRecord(
-                                nodeId = op.nodeId,
-                                isFolder = true,
-                                parentFolderId = op.parentFolderId,
-                                name = op.name,
-                                size = 0L,
-                                gcid = "",
-                                source = null,
-                                meta = null,
-                                restoredFileId = null,
-                                createdAt = existing?.createdAt ?: op.createdAt,
-                                updatedAt = op.createdAt,
-                                updatedClock = clock,
-                                updatedActor = actor,
-                                deletedAt = null,
-                                deletedClock = null,
-                                deletedActor = null,
-                            ),
-                        )
-                    }
-                    is VaultOp.UpsertFile -> {
-                        val existing = nodesById[op.nodeId]
-                        putMemNode(
-                            NodeRecord(
-                                nodeId = op.nodeId,
-                                isFolder = false,
-                                parentFolderId = op.parentFolderId,
-                                name = op.name,
-                                size = op.size,
-                                gcid = op.gcid,
-                                source = op.source,
-                                meta = op.meta,
-                                restoredFileId = existing?.restoredFileId,
-                                createdAt = existing?.createdAt ?: op.createdAt,
-                                updatedAt = op.createdAt,
-                                updatedClock = clock,
-                                updatedActor = actor,
-                                deletedAt = null,
-                                deletedClock = null,
-                                deletedActor = null,
-                            ),
-                        )
-                    }
-                    is VaultOp.RenameNode -> {
-                        val existing = nodesById[op.nodeId] ?: continue
-                        if (!existing.isActive) continue
-                        putMemNode(
-                            existing.copy(
-                                name = op.newName,
-                                updatedAt = op.updatedAt,
-                                updatedClock = clock,
-                                updatedActor = actor,
-                            ),
-                        )
-                    }
-                    is VaultOp.MoveNode -> {
-                        val existing = nodesById[op.nodeId] ?: continue
-                        if (!existing.isActive) continue
-                        if (VirtualVaultLocation.isVirtualFolder(op.newParentFolderId)) {
-                            val destId = VirtualVaultLocation.nodeIdOf(op.newParentFolderId)
-                            val destNode = destId?.let { nodesById[it] }
-                            if (destNode == null || !destNode.isFolder || !destNode.isActive) continue
-                        }
-                        if (existing.isFolder && createsCycleInMem(op.nodeId, op.newParentFolderId)) continue
-                        putMemNode(
-                            existing.copy(
-                                parentFolderId = op.newParentFolderId,
-                                updatedAt = op.updatedAt,
-                                updatedClock = clock,
-                                updatedActor = actor,
-                            ),
-                        )
-                    }
-                    is VaultOp.DeleteNode -> {
-                        for (targetId in collectSubtreeInMem(op.nodeId)) {
-                            val existing = nodesById[targetId] ?: continue
-                            putMemNode(
-                                existing.copy(
-                                    deletedAt = op.deletedAt,
-                                    deletedClock = clock,
-                                    deletedActor = actor,
-                                ),
-                            )
-                        }
-                    }
-                    is VaultOp.RestoreSnapshot -> {
-                        for (snap in op.nodes) {
-                            val existing = nodesById[snap.nodeId]
-                            val revived = if (existing == null) {
-                                NodeRecord(
-                                    nodeId = snap.nodeId,
-                                    isFolder = snap.isFolder,
-                                    parentFolderId = snap.parentFolderId,
-                                    name = snap.name,
-                                    size = snap.size,
-                                    gcid = snap.gcid,
-                                    source = snap.source,
-                                    meta = snap.meta,
-                                    restoredFileId = snap.restoredFileId,
-                                    createdAt = snap.createdAt,
-                                    updatedAt = op.restoredAt,
-                                    updatedClock = clock,
-                                    updatedActor = actor,
-                                    deletedAt = null,
-                                    deletedClock = null,
-                                    deletedActor = null,
-                                )
-                            } else if (!existing.isActive) {
-                                existing.copy(
-                                    parentFolderId = snap.parentFolderId,
-                                    name = snap.name,
-                                    restoredFileId = snap.restoredFileId,
-                                    updatedAt = op.restoredAt,
-                                    updatedClock = clock,
-                                    updatedActor = actor,
-                                    deletedAt = null,
-                                    deletedClock = null,
-                                    deletedActor = null,
-                                )
-                            } else {
-                                existing
-                            }
-                            putMemNode(revived)
-                        }
-                    }
-                    is VaultOp.MarkRestored -> {
-                        val existing = nodesById[op.nodeId] ?: continue
-                        if (!existing.isActive) continue
-                        putMemNode(
-                            existing.copy(
-                                restoredFileId = op.restoredFileId,
-                                updatedAt = op.updatedAt,
-                                updatedClock = clock,
-                                updatedActor = actor,
-                            ),
-                        )
-                    }
-                }
-            }
-        }
-
+        // Full deterministic streaming replay in SQLite (no in-memory nodesById / childrenIndex!).
         db.execute("DELETE FROM vault_nodes")
-        for (node in nodesById.values) {
-            upsertNodeRowInTx(db, node)
+        db.execute("INSERT INTO vault_nodes SELECT * FROM vault_checkpoint_nodes")
+
+        val readyUncovered = allMeta.filter { it.batchId in materializedIds && it.batchId !in coveredByCheckpoint }
+        val canonicalReady = sortBatchMetaTopologically(readyUncovered)
+        val touched = LinkedHashSet<String>()
+        for (meta in canonicalReady) {
+            val ops = loadBatchOpsInTx(db, meta.batchId) ?: continue
+            if (ops.isEmpty()) continue
+            val report = applyOpsInTx(db, meta.logicalClock, meta.actorId, ops)
+            touched += report.touchedFolders
         }
-        return true
+        recomputeAllFolderStatsInTx(db)
+        return PromoteReport(
+            promotedAny = true,
+            promotedCount = newlyPromoted.size,
+            usedFullReplay = true,
+            touchedFolders = touched,
+        )
+    }
+
+    private fun recomputeFolderStatsForDirtyInTx(db: PikoTreeDatabase, dirtyParents: Set<String>) {
+        if (dirtyParents.isEmpty()) return
+        val depthByFolder = HashMap<String, Int>()
+        val unreachableVirtual = HashSet<String>()
+
+        for (dirty in dirtyParents) {
+            if (!VirtualVaultLocation.isVirtualFolder(dirty)) {
+                depthByFolder[dirty] = 0
+                continue
+            }
+            val chain = ArrayList<String>()
+            var cur = dirty
+            val seen = HashSet<String>()
+            var reachable = true
+            while (VirtualVaultLocation.isVirtualFolder(cur)) {
+                if (!seen.add(cur)) {
+                    reachable = false
+                    break
+                }
+                val nodeId = VirtualVaultLocation.nodeIdOf(cur)
+                val info = nodeId?.let { loadParentAndKindInDb(db, it) }
+                if (info == null || !info.isFolder || !info.isActive) {
+                    reachable = false
+                    break
+                }
+                chain += cur
+                cur = info.parentFolderId
+            }
+            if (!reachable) {
+                unreachableVirtual += dirty
+                chain.forEach { unreachableVirtual += it }
+            } else {
+                // cur is the real anchor (depth 0); chain.last() has depth 1, ..., chain.first() has depth chain.size
+                depthByFolder[cur] = 0
+                for (i in chain.indices) {
+                    val depth = chain.size - i
+                    val existing = depthByFolder[chain[i]]
+                    if (existing == null || depth > existing) {
+                        depthByFolder[chain[i]] = depth
+                    }
+                }
+            }
+        }
+
+        for (dead in unreachableVirtual) {
+            db.execute("DELETE FROM vault_folder_stats WHERE folder_id = ?", listOf(dead))
+        }
+
+        // Process deepest virtual folders first so parent folders read freshly updated child stats.
+        val ordered = depthByFolder.entries.sortedByDescending { it.value }.map { it.key }
+        for (folderId in ordered) {
+            var hasAnyChild = false
+            var count = 0
+            var bytes = 0L
+            var directVideo: String? = null
+            var directImage: String? = null
+            var subVideo: String? = null
+            var subImage: String? = null
+
+            db.query(
+                """
+                SELECT n.kind, n.name, n.size, n.gcid, n.meta_json, n.restored_file_id,
+                       s.file_count, s.total_bytes, s.cover_token
+                FROM vault_nodes n
+                LEFT JOIN vault_folder_stats s ON n.kind = 'FOLDER' AND s.folder_id = ('vdir:' || n.node_id)
+                WHERE n.parent_ref = ? AND n.deleted_at IS NULL
+                ORDER BY n.created_at ASC, n.node_id ASC
+                """.trimIndent(),
+                listOf(toParentRef(folderId)),
+            ).use { cursor ->
+                while (cursor.next()) {
+                    hasAnyChild = true
+                    val isFolder = cursor.string(0) == "FOLDER"
+                    if (!isFolder) {
+                        val restoredFileId = cursor.string(5)
+                        if (restoredFileId == null) {
+                            count += 1
+                            bytes += cursor.long(2) ?: 0L
+                            if (directVideo == null || directImage == null) {
+                                val gcid = cursor.string(3).orEmpty()
+                                if (gcid.isNotBlank()) {
+                                    val name = cursor.string(1).orEmpty()
+                                    val mime = parseMimeTypeOnly(cursor.string(4))
+                                    val tok = fileCoverTokenFast(name, gcid, mime)
+                                    if (tok != null) {
+                                        if (tok.startsWith("img:")) {
+                                            if (directImage == null) directImage = tok
+                                        } else if (directVideo == null) {
+                                            directVideo = tok
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        count += (cursor.long(6) ?: 0L).toInt()
+                        bytes += cursor.long(7) ?: 0L
+                        val subCover = cursor.string(8)?.takeIf { it.isNotEmpty() }
+                        if (subCover != null) {
+                            if (subCover.startsWith("img:")) {
+                                if (subImage == null) subImage = subCover
+                            } else if (subVideo == null) {
+                                subVideo = subCover
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (hasAnyChild) {
+                val chosenCover = directVideo ?: subVideo ?: directImage ?: subImage
+                db.execute(
+                    "INSERT OR REPLACE INTO vault_folder_stats(folder_id, file_count, total_bytes, cover_token) VALUES (?, ?, ?, ?)",
+                    listOf(folderId, count.toLong(), bytes, chosenCover),
+                )
+            } else {
+                db.execute("DELETE FROM vault_folder_stats WHERE folder_id = ?", listOf(folderId))
+            }
+        }
+    }
+
+    /**
+     * Recomputes `vault_folder_stats` across the entire tree without loading any file [NodeRecord]s
+     * into Java heap: only folder skeleton edges and per-folder numeric accumulators reside in RAM
+     * temporarily during the single streaming scan of `vault_nodes`.
+     */
+    private fun recomputeAllFolderStatsInTx(db: PikoTreeDatabase) {
+        val folderParents = LinkedHashMap<String, String>() // folderNodeId -> parentFolderId (in created_at ASC order)
+        db.query(
+            """
+            SELECT node_id, parent_ref
+            FROM vault_nodes
+            WHERE kind = 'FOLDER' AND deleted_at IS NULL
+            ORDER BY created_at ASC, node_id ASC
+            """.trimIndent(),
+        ).use { cursor ->
+            while (cursor.next()) {
+                val nodeId = cursor.string(0) ?: continue
+                val parentRef = cursor.string(1) ?: continue
+                folderParents[nodeId] = fromParentRef(parentRef)
+            }
+        }
+
+        // Determine reachable virtual folders and their depth from a real anchor.
+        val depthByVirtualFolder = HashMap<String, Int>() // vdir:<id> -> depth (>= 1)
+        val childFoldersByParent = LinkedHashMap<String, MutableList<String>>()
+        for ((nodeId, parentFolderId) in folderParents) {
+            var cur = parentFolderId
+            var depth = 1
+            var ok = true
+            val seen = HashSet<String>().apply { add(VirtualVaultLocation.of(nodeId)) }
+            while (VirtualVaultLocation.isVirtualFolder(cur)) {
+                if (!seen.add(cur)) {
+                    ok = false
+                    break
+                }
+                val pNodeId = VirtualVaultLocation.nodeIdOf(cur)
+                val pParent = pNodeId?.let { folderParents[it] }
+                if (pParent == null) {
+                    ok = false
+                    break
+                }
+                depth++
+                cur = pParent
+            }
+            if (ok) {
+                val vId = VirtualVaultLocation.of(nodeId)
+                depthByVirtualFolder[vId] = depth
+                childFoldersByParent.getOrPut(parentFolderId) { ArrayList() } += vId
+            }
+        }
+
+        val statsByFolder = HashMap<String, FolderStatAcc>(childFoldersByParent.size + 16)
+        for (parentId in childFoldersByParent.keys) {
+            statsByFolder.getOrPut(parentId) { FolderStatAcc() }
+        }
+
+        // Single streaming scan over active un-restored files (zero NodeRecord allocations!).
+        db.query(
+            """
+            SELECT parent_ref, name, size, gcid, meta_json
+            FROM vault_nodes
+            WHERE kind = 'FILE' AND deleted_at IS NULL AND restored_file_id IS NULL
+            ORDER BY created_at ASC, node_id ASC
+            """.trimIndent(),
+        ).use { cursor ->
+            while (cursor.next()) {
+                val parentRef = cursor.string(0) ?: continue
+                val parentFolderId = fromParentRef(parentRef)
+                if (VirtualVaultLocation.isVirtualFolder(parentFolderId) && parentFolderId !in depthByVirtualFolder) {
+                    continue
+                }
+                val acc = statsByFolder.getOrPut(parentFolderId) { FolderStatAcc() }
+                acc.count += 1
+                acc.bytes += cursor.long(2) ?: 0L
+                if (acc.firstVideo == null || acc.firstImage == null) {
+                    val gcid = cursor.string(3).orEmpty()
+                    if (gcid.isNotBlank()) {
+                        val name = cursor.string(1).orEmpty()
+                        val mime = parseMimeTypeOnly(cursor.string(4))
+                        val tok = fileCoverTokenFast(name, gcid, mime)
+                        if (tok != null) {
+                            if (tok.startsWith("img:")) {
+                                if (acc.firstImage == null) acc.firstImage = tok
+                            } else if (acc.firstVideo == null) {
+                                acc.firstVideo = tok
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Bottom-up propagation from deepest virtual folders to their parents (preserving child order).
+        val allParentsOrdered = childFoldersByParent.keys.sortedByDescending { depthByVirtualFolder[it] ?: 0 }
+        for (parentId in allParentsOrdered) {
+            val acc = statsByFolder.getOrPut(parentId) { FolderStatAcc() }
+            val subFolders = childFoldersByParent[parentId].orEmpty()
+            for (subId in subFolders) {
+                val sub = statsByFolder[subId] ?: continue
+                acc.count += sub.count
+                acc.bytes += sub.bytes
+                val subCover = sub.firstVideo ?: sub.firstImage
+                if (subCover != null) {
+                    if (subCover.startsWith("img:")) {
+                        if (acc.firstImage == null) acc.firstImage = subCover
+                    } else if (acc.firstVideo == null) {
+                        acc.firstVideo = subCover
+                    }
+                }
+            }
+        }
+
+        db.execute("DELETE FROM vault_folder_stats")
+        for ((folderId, acc) in statsByFolder) {
+            val chosenCover = acc.firstVideo ?: acc.firstImage
+            db.execute(
+                "INSERT INTO vault_folder_stats(folder_id, file_count, total_bytes, cover_token) VALUES (?, ?, ?, ?)",
+                listOf(folderId, acc.count.toLong(), acc.bytes, chosenCover),
+            )
+        }
+    }
+
+    private fun publishProjectionLocked(account: String, db: PikoTreeDatabase, bumpRevision: Boolean) {
+        val realAnchors = LinkedHashSet<String>()
+        db.query(
+            """
+            SELECT DISTINCT parent_ref
+            FROM vault_nodes
+            WHERE deleted_at IS NULL
+              AND parent_ref LIKE 'real:%'
+              AND (kind = 'FOLDER' OR restored_file_id IS NULL)
+            """.trimIndent(),
+        ).use { cursor ->
+            while (cursor.next()) {
+                cursor.string(0)?.let { realAnchors += fromParentRef(it) }
+            }
+        }
+        val activeNodeCount = queryCount(db, "SELECT COUNT(*) FROM vault_nodes WHERE deleted_at IS NULL")
+        val activeFolderCount = queryCount(db, "SELECT COUNT(*) FROM vault_nodes WHERE deleted_at IS NULL AND kind = 'FOLDER'")
+        val (unsyncedCount, unmaterializedCount, syncState) = querySyncSummary(db)
+        val prev = _projection.value
+        val nextRev = if (bumpRevision || prev.account != account) prev.revision + 1L else prev.revision
+        _projection.value = Projection(
+            account = account,
+            revision = nextRev,
+            realFoldersWithVault = realAnchors,
+            activeNodeCount = activeNodeCount,
+            activeFolderCount = activeFolderCount,
+            unsyncedCount = unsyncedCount,
+            unmaterializedCount = unmaterializedCount,
+            syncState = syncState,
+        )
+    }
+
+    private fun reloadSyncSummaryOnlyLocked(account: String, db: PikoTreeDatabase) {
+        val (unsyncedCount, unmaterializedCount, syncState) = querySyncSummary(db)
+        _projection.value = _projection.value.copy(
+            account = account,
+            unsyncedCount = unsyncedCount,
+            unmaterializedCount = unmaterializedCount,
+            syncState = syncState,
+        )
     }
 
     private fun upsertNodeRowInTx(db: PikoTreeDatabase, node: NodeRecord) {
@@ -1592,10 +2404,210 @@ class AccountVaultLedger(
         )
     }
 
+    private fun upsertCheckpointNodeInTx(db: PikoTreeDatabase, tableName: String, node: VaultCheckpointNode) {
+        val metaJson = node.meta?.let { json.encodeToString(VaultMediaMeta.serializer(), it) }
+        db.execute(
+            """
+            INSERT OR REPLACE INTO $tableName(
+                node_id, kind, parent_ref, name, size, gcid, source, meta_json, restored_file_id,
+                created_at, updated_at, updated_clock, updated_actor, deleted_at, deleted_clock, deleted_actor
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """.trimIndent(),
+            listOf(
+                node.nodeId,
+                if (node.isFolder) "FOLDER" else "FILE",
+                toParentRef(node.parentFolderId),
+                node.name,
+                node.size,
+                node.gcid,
+                node.source,
+                metaJson,
+                node.restoredFileId,
+                node.createdAt,
+                node.updatedAt,
+                node.updatedClock,
+                node.updatedActor,
+                node.deletedAt,
+                node.deletedClock,
+                node.deletedActor,
+            ),
+        )
+    }
+
+    private fun writeCheckpointMetaInTx(db: PikoTreeDatabase, meta: VaultCheckpointMeta) {
+        db.execute(
+            """
+            INSERT OR REPLACE INTO vault_checkpoint_meta(
+                id, schema_version, logical_clock, actor_id, created_at,
+                covered_batch_ids_json, leaf_batch_ids_json, digest
+            ) VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+            """.trimIndent(),
+            listOf(
+                meta.schema.toLong(),
+                meta.logicalClock,
+                meta.actorId,
+                meta.createdAt,
+                json.encodeToString(stringListSerializer, meta.coveredBatchIds),
+                json.encodeToString(stringListSerializer, meta.leafBatchIds),
+                meta.digest,
+            ),
+        )
+    }
+
+    private fun loadCheckpointMetaInDb(db: PikoTreeDatabase): VaultCheckpointMeta? {
+        db.query(
+            """
+            SELECT schema_version, logical_clock, actor_id, created_at,
+                   covered_batch_ids_json, leaf_batch_ids_json, digest
+            FROM vault_checkpoint_meta
+            WHERE id = 1
+            """.trimIndent(),
+        ).use { cursor ->
+            if (!cursor.next()) return null
+            val schema = (cursor.long(0) ?: 1L).toInt()
+            val logicalClock = cursor.long(1) ?: 0L
+            val actorId = cursor.string(2).orEmpty()
+            val createdAt = cursor.long(3) ?: 0L
+            val covered = runCatching {
+                json.decodeFromString(stringListSerializer, cursor.string(4).orEmpty())
+            }.getOrDefault(emptyList())
+            val leaves = runCatching {
+                json.decodeFromString(stringListSerializer, cursor.string(5).orEmpty())
+            }.getOrDefault(emptyList())
+            val digest = cursor.string(6).orEmpty()
+            if (digest.isBlank()) return null
+            return VaultCheckpointMeta(
+                schema = schema,
+                logicalClock = logicalClock,
+                actorId = actorId,
+                createdAt = createdAt,
+                coveredBatchIds = covered,
+                leafBatchIds = leaves,
+                digest = digest,
+            )
+        }
+    }
+
+    private fun loadAppliedSnapshotFilesInDb(db: PikoTreeDatabase): Set<String> {
+        val raw = db.scalarString("SELECT value FROM vault_ledger_meta WHERE key = ?", listOf(META_KEY_APPLIED_SNAPSHOTS))
+            ?.takeIf { it.isNotBlank() } ?: return emptySet()
+        return runCatching {
+            json.decodeFromString(stringListSerializer, raw).toSet()
+        }.getOrDefault(emptySet())
+    }
+
+    private fun recordAppliedSnapshotFileInTx(db: PikoTreeDatabase, remoteFileName: String) {
+        val current = LinkedHashSet<String>()
+        val raw = db.scalarString("SELECT value FROM vault_ledger_meta WHERE key = ?", listOf(META_KEY_APPLIED_SNAPSHOTS))
+        if (!raw.isNullOrBlank()) {
+            runCatching { json.decodeFromString(stringListSerializer, raw) }.getOrNull()?.let(current::addAll)
+        }
+        current.remove(remoteFileName)
+        current.add(remoteFileName)
+        val trimmed = if (current.size > MAX_TRACKED_APPLIED_SNAPSHOTS) {
+            current.toList().takeLast(MAX_TRACKED_APPLIED_SNAPSHOTS)
+        } else {
+            current.toList()
+        }
+        db.execute(
+            "INSERT OR REPLACE INTO vault_ledger_meta(key, value) VALUES (?, ?)",
+            listOf(META_KEY_APPLIED_SNAPSHOTS, json.encodeToString(stringListSerializer, trimmed)),
+        )
+    }
+
+    private fun computeCheckpointDigestFromTableInTx(
+        db: PikoTreeDatabase,
+        tableName: String,
+        logicalClock: Long,
+        actorId: String,
+        coveredBatchIds: List<String>,
+        leafBatchIds: List<String>,
+    ): String = VaultSnapshotStreaming.computeDigestStreaming(
+        logicalClock = logicalClock,
+        actorId = actorId,
+        coveredBatchIds = coveredBatchIds,
+        leafBatchIds = leafBatchIds,
+    ) { consumer ->
+        db.query(
+            """
+            SELECT node_id, kind, parent_ref, name, size, gcid, source, meta_json, restored_file_id,
+                   created_at, updated_at, updated_clock, updated_actor, deleted_at, deleted_clock, deleted_actor
+            FROM $tableName
+            ORDER BY node_id ASC
+            """.trimIndent(),
+        ).use { cursor ->
+            val iter = object : Iterator<VaultCheckpointNode> {
+                private var prepared: VaultCheckpointNode? = null
+                private var checked = false
+
+                private fun advance() {
+                    if (checked) return
+                    checked = true
+                    prepared = null
+                    while (cursor.next()) {
+                        val row = parseCheckpointNodeRow(cursor)
+                        if (row != null) {
+                            prepared = row
+                            break
+                        }
+                    }
+                }
+
+                override fun hasNext(): Boolean {
+                    advance()
+                    return prepared != null
+                }
+
+                override fun next(): VaultCheckpointNode {
+                    advance()
+                    val item = prepared ?: throw NoSuchElementException()
+                    prepared = null
+                    checked = false
+                    return item
+                }
+            }
+            consumer(iter)
+        }
+    }
+
+    private fun forEachCheckpointNodeInTableOrdered(
+        db: PikoTreeDatabase,
+        tableName: String,
+        consume: (VaultCheckpointNode) -> Unit,
+    ) {
+        db.query(
+            """
+            SELECT node_id, kind, parent_ref, name, size, gcid, source, meta_json, restored_file_id,
+                   created_at, updated_at, updated_clock, updated_actor, deleted_at, deleted_clock, deleted_actor
+            FROM $tableName
+            ORDER BY created_at ASC, node_id ASC
+            """.trimIndent(),
+        ).use { cursor ->
+            while (cursor.next()) {
+                parseCheckpointNodeRow(cursor)?.let(consume)
+            }
+        }
+    }
+
+    private fun loadCheckpointNodeInTx(db: PikoTreeDatabase, tableName: String, nodeId: String): VaultCheckpointNode? {
+        db.query(
+            """
+            SELECT node_id, kind, parent_ref, name, size, gcid, source, meta_json, restored_file_id,
+                   created_at, updated_at, updated_clock, updated_actor, deleted_at, deleted_clock, deleted_actor
+            FROM $tableName
+            WHERE node_id = ?
+            """.trimIndent(),
+            listOf(nodeId),
+        ).use { cursor ->
+            if (!cursor.next()) return null
+            return parseCheckpointNodeRow(cursor)
+        }
+    }
+
     private fun currentLeafBatchIdsInTx(db: PikoTreeDatabase): List<String> {
         val allIds = LinkedHashSet<String>()
         val referencedParents = HashSet<String>()
-        loadCheckpointInTx(db)?.leafBatchIds?.forEach(allIds::add)
+        loadCheckpointMetaInDb(db)?.leafBatchIds?.forEach(allIds::add)
         db.query("SELECT batch_id, parents_json FROM vault_batches WHERE materialized = 1 ORDER BY logical_clock ASC").use { cursor ->
             while (cursor.next()) {
                 val id = cursor.string(0) ?: continue
@@ -1648,9 +2660,9 @@ class AccountVaultLedger(
         val visited = HashSet<String>()
         while (visited.add(cur)) {
             if (cur == movingFolderNodeId) return true
-            val parentNode = loadNodeInTx(db, cur) ?: return false
-            if (!parentNode.isActive) return true
-            cur = VirtualVaultLocation.nodeIdOf(parentNode.parentFolderId) ?: return false
+            val parentInfo = loadParentAndKindInDb(db, cur) ?: return false
+            if (!parentInfo.isActive) return true
+            cur = VirtualVaultLocation.nodeIdOf(parentInfo.parentFolderId) ?: return false
         }
         return true
     }
@@ -1663,12 +2675,12 @@ class AccountVaultLedger(
         while (queue.isNotEmpty()) {
             val id = queue.removeFirst()
             if (!seen.add(id)) continue
-            val node = loadNodeInTx(db, id) ?: continue
+            val info = loadParentAndKindInDb(db, id) ?: continue
             result += id
-            if (node.isFolder) {
+            if (info.isFolder) {
                 db.query(
                     "SELECT node_id FROM vault_nodes WHERE parent_ref = ?",
-                    listOf(node.virtualFolderId),
+                    listOf(VirtualVaultLocation.of(id)),
                 ).use { cursor ->
                     while (cursor.next()) {
                         cursor.string(0)?.let(queue::addLast)
@@ -1677,6 +2689,61 @@ class AccountVaultLedger(
             }
         }
         return result
+    }
+
+    private fun isFolderReachableInDb(db: PikoTreeDatabase, folderId: String): Boolean {
+        if (!VirtualVaultLocation.isVirtualFolder(folderId)) return true
+        val nodeId = VirtualVaultLocation.nodeIdOf(folderId) ?: return false
+        val info = loadParentAndKindInDb(db, nodeId) ?: return false
+        if (!info.isFolder || !info.isActive) return false
+        return isParentChainReachableInDb(db, info.parentFolderId, initialVisited = nodeId)
+    }
+
+    private fun isParentChainReachableInDb(
+        db: PikoTreeDatabase,
+        parentFolderId: String,
+        initialVisited: String? = null,
+    ): Boolean {
+        var cur = parentFolderId
+        if (!VirtualVaultLocation.isVirtualFolder(cur)) return true
+        val seen = HashSet<String>()
+        if (initialVisited != null) seen += initialVisited
+        while (VirtualVaultLocation.isVirtualFolder(cur)) {
+            val pId = VirtualVaultLocation.nodeIdOf(cur) ?: return false
+            if (!seen.add(pId)) return false
+            val info = loadParentAndKindInDb(db, pId) ?: return false
+            if (!info.isFolder || !info.isActive) return false
+            cur = info.parentFolderId
+        }
+        return true
+    }
+
+    private fun loadParentAndKindInDb(db: PikoTreeDatabase, nodeId: String): ParentAndKind? {
+        db.query(
+            "SELECT parent_ref, kind, deleted_at FROM vault_nodes WHERE node_id = ?",
+            listOf(nodeId),
+        ).use { cursor ->
+            if (!cursor.next()) return null
+            val parentRef = cursor.string(0) ?: return null
+            val isFolder = cursor.string(1) == "FOLDER"
+            val isActive = cursor.long(2) == null
+            return ParentAndKind(fromParentRef(parentRef), isFolder, isActive)
+        }
+    }
+
+    private fun loadActiveNodeInDb(db: PikoTreeDatabase, nodeId: String): NodeRecord? {
+        db.query(
+            """
+            SELECT node_id, kind, parent_ref, name, size, gcid, source, meta_json, restored_file_id,
+                   created_at, updated_at, updated_clock, updated_actor, deleted_at, deleted_clock, deleted_actor
+            FROM vault_nodes
+            WHERE node_id = ? AND deleted_at IS NULL
+            """.trimIndent(),
+            listOf(nodeId),
+        ).use { cursor ->
+            if (!cursor.next()) return null
+            return parseNodeRow(cursor)
+        }
     }
 
     private fun loadNodeInTx(db: PikoTreeDatabase, nodeId: String): NodeRecord? {
@@ -1694,32 +2761,39 @@ class AccountVaultLedger(
         }
     }
 
-    private fun loadAllNodesFromDb(db: PikoTreeDatabase): Map<String, NodeRecord> {
-        val out = LinkedHashMap<String, NodeRecord>()
+    private fun loadActiveChildrenInDb(db: PikoTreeDatabase, parentFolderId: String): List<NodeRecord> {
+        val out = ArrayList<NodeRecord>()
         db.query(
             """
             SELECT node_id, kind, parent_ref, name, size, gcid, source, meta_json, restored_file_id,
                    created_at, updated_at, updated_clock, updated_actor, deleted_at, deleted_clock, deleted_actor
             FROM vault_nodes
+            WHERE parent_ref = ? AND deleted_at IS NULL
             ORDER BY created_at ASC, node_id ASC
             """.trimIndent(),
+            listOf(toParentRef(parentFolderId)),
         ).use { cursor ->
             while (cursor.next()) {
-                val n = parseNodeRow(cursor) ?: continue
-                out[n.nodeId] = n
+                parseNodeRow(cursor)?.let(out::add)
             }
         }
         return out
     }
 
-    private fun loadCheckpointInTx(db: PikoTreeDatabase): VaultCheckpointSnapshot? {
-        val raw = db.scalarString("SELECT snapshot_json FROM vault_checkpoint WHERE id = 1", emptyList())
-            ?.takeIf { it.isNotBlank() } ?: return null
-        return decodeSnapshot(raw)
+    private fun hasActiveChildrenInDb(db: PikoTreeDatabase, parentFolderId: String): Boolean {
+        db.query(
+            "SELECT 1 FROM vault_nodes WHERE parent_ref = ? AND deleted_at IS NULL LIMIT 1",
+            listOf(toParentRef(parentFolderId)),
+        ).use { cursor ->
+            return cursor.next()
+        }
     }
 
-    private fun countUnmaterializedBatches(db: PikoTreeDatabase): Int {
-        db.query("SELECT COUNT(*) FROM vault_batches WHERE materialized = 0").use { cursor ->
+    private fun countUnmaterializedBatches(db: PikoTreeDatabase): Int =
+        queryCount(db, "SELECT COUNT(*) FROM vault_batches WHERE materialized = 0")
+
+    private fun queryCount(db: PikoTreeDatabase, sql: String, params: List<Any?> = emptyList()): Int {
+        db.query(sql, params).use { cursor ->
             return if (cursor.next()) (cursor.long(0) ?: 0L).toInt() else 0
         }
     }
@@ -1763,13 +2837,25 @@ class AccountVaultLedger(
         )
     }
 
-    private fun reloadSyncSummaryOnly(account: String, db: PikoTreeDatabase) {
-        val (unsyncedCount, unmaterializedCount, syncState) = querySyncSummary(db)
-        _projection.value = _projection.value.copy(
-            account = account,
-            unsyncedCount = unsyncedCount,
-            unmaterializedCount = unmaterializedCount,
-            syncState = syncState,
+    private fun parseCheckpointNodeRow(cursor: PikoTreeCursor): VaultCheckpointNode? {
+        val n = parseNodeRow(cursor) ?: return null
+        return VaultCheckpointNode(
+            nodeId = n.nodeId,
+            isFolder = n.isFolder,
+            parentFolderId = n.parentFolderId,
+            name = n.name,
+            size = n.size,
+            gcid = n.gcid,
+            source = n.source,
+            meta = n.meta,
+            restoredFileId = n.restoredFileId,
+            createdAt = n.createdAt,
+            updatedAt = n.updatedAt,
+            updatedClock = n.updatedClock,
+            updatedActor = n.updatedActor,
+            deletedAt = n.deletedAt,
+            deletedClock = n.deletedClock,
+            deletedActor = n.deletedActor,
         )
     }
 
@@ -1793,289 +2879,25 @@ class AccountVaultLedger(
         return Triple(unsynced, unmaterialized, state)
     }
 
-    private fun fileCoverToken(file: NodeRecord): String? {
-        if (file.gcid.isBlank() || file.restoredFileId != null) return null
+    private fun parseMimeTypeOnly(metaJson: String?): String {
+        if (metaJson.isNullOrBlank()) return ""
+        return runCatching { json.decodeFromString(VaultMediaMeta.serializer(), metaJson).mimeType.orEmpty() }
+            .getOrDefault("")
+    }
+
+    private fun fileCoverTokenFast(name: String, gcid: String, mimeType: String): String? {
+        if (gcid.isBlank()) return null
         val probe = FileStat(
             id = "",
             kind = FileKind.FILE,
-            name = file.name,
-            mimeType = file.meta?.mimeType.orEmpty(),
+            name = name,
+            mimeType = mimeType,
         )
         return when {
-            probe.isPlayableVideo() -> file.gcid
-            probe.isPreviewableImage() -> "img:${file.gcid}"
+            probe.isPlayableVideo() -> gcid
+            probe.isPreviewableImage() -> "img:$gcid"
             else -> null
         }
-    }
-
-    private fun applyIncrementalProjectionLocked(
-        account: String,
-        db: PikoTreeDatabase,
-        prev: Projection,
-        report: StepApplyReport,
-    ) {
-        val nextActive = LinkedHashMap<String, NodeRecord>(prev.activeById.size + report.updatedActiveNodes.size)
-        nextActive.putAll(prev.activeById)
-        for ((nodeId, updated) in report.updatedActiveNodes) {
-            if (updated == null || !updated.isActive) {
-                nextActive.remove(nodeId)
-            } else {
-                var parent = updated.parentFolderId
-                var reachable = true
-                val seen = HashSet<String>()
-                while (VirtualVaultLocation.isVirtualFolder(parent)) {
-                    if (!seen.add(parent)) { reachable = false; break }
-                    val pNode = VirtualVaultLocation.nodeIdOf(parent)?.let { nextActive[it] }
-                    if (pNode == null || !pNode.isFolder) { reachable = false; break }
-                    parent = pNode.parentFolderId
-                }
-                if (reachable) nextActive[nodeId] = updated else nextActive.remove(nodeId)
-            }
-        }
-
-        val nextChildren = LinkedHashMap<String, List<NodeRecord>>(prev.childrenByParent)
-        val nextRealWithVault = LinkedHashSet<String>(prev.realFoldersWithVault)
-        val nodeComparator = compareBy<NodeRecord> { it.createdAt }.thenBy { it.nodeId }
-
-        val affectedAncestors = LinkedHashSet<String>()
-        fun markFolderAndAncestors(folderId: String) {
-            var cur = folderId
-            val seen = HashSet<String>()
-            while (seen.add(cur)) {
-                affectedAncestors += cur
-                if (!VirtualVaultLocation.isVirtualFolder(cur)) break
-                val pNode = VirtualVaultLocation.nodeIdOf(cur)?.let { nextActive[it] } ?: break
-                cur = pNode.parentFolderId
-            }
-        }
-        report.dirtyParentFolders.forEach(::markFolderAndAncestors)
-
-        for (dirtyParent in report.dirtyParentFolders) {
-            val baseList = ArrayList<NodeRecord>()
-            prev.childrenByParent[dirtyParent].orEmpty().forEach { child ->
-                if (child.nodeId !in report.updatedActiveNodes) {
-                    if (child.nodeId in nextActive) baseList += child
-                }
-            }
-            for ((nodeId, updated) in report.updatedActiveNodes) {
-                if (updated != null && nodeId in nextActive && updated.parentFolderId == dirtyParent) {
-                    baseList += updated
-                }
-            }
-            baseList.sortWith(nodeComparator)
-            if (baseList.isEmpty()) {
-                nextChildren.remove(dirtyParent)
-                if (!VirtualVaultLocation.isVirtualFolder(dirtyParent)) {
-                    nextRealWithVault.remove(dirtyParent)
-                }
-            } else {
-                nextChildren[dirtyParent] = baseList
-                if (!VirtualVaultLocation.isVirtualFolder(dirtyParent)) {
-                    if (baseList.any { it.isFolder || it.restoredFileId == null }) {
-                        nextRealWithVault += dirtyParent
-                    } else {
-                        nextRealWithVault.remove(dirtyParent)
-                    }
-                }
-            }
-        }
-
-        val nextCovers = HashMap<String, String>(prev.coverByFolderId)
-        val nextSubtreeBytes = HashMap<String, Pair<Int, Long>>(prev.subtreeBytesByFolderId)
-        affectedAncestors.forEach {
-            nextCovers.remove(it)
-            nextSubtreeBytes.remove(it)
-        }
-
-        val visiting = HashSet<String>()
-        fun recomputeFolder(folderId: String): Pair<Pair<Int, Long>, String?> {
-            nextSubtreeBytes[folderId]?.let { cached -> return cached to nextCovers[folderId] }
-            if (!visiting.add(folderId)) return (0 to 0L) to null
-            val kids = nextChildren[folderId].orEmpty()
-            if (kids.isEmpty()) {
-                visiting.remove(folderId)
-                return (0 to 0L) to null
-            }
-            var count = 0
-            var bytes = 0L
-            var firstVideo: String? = null
-            var firstImage: String? = null
-            for (child in kids) {
-                if (!child.isFolder && child.restoredFileId == null) {
-                    count += 1
-                    bytes += child.size
-                    val tok = fileCoverToken(child)
-                    if (tok != null) {
-                        if (tok.startsWith("img:")) {
-                            if (firstImage == null) firstImage = tok
-                        } else if (firstVideo == null) {
-                            firstVideo = tok
-                        }
-                    }
-                }
-            }
-            for (child in kids) {
-                if (child.isFolder) {
-                    val (subUsage, subCover) = recomputeFolder(child.virtualFolderId)
-                    count += subUsage.first
-                    bytes += subUsage.second
-                    if (subCover != null) {
-                        if (subCover.startsWith("img:")) {
-                            if (firstImage == null) firstImage = subCover
-                        } else if (firstVideo == null) {
-                            firstVideo = subCover
-                        }
-                    }
-                }
-            }
-            visiting.remove(folderId)
-            val chosen = firstVideo ?: firstImage
-            if (chosen != null) nextCovers[folderId] = chosen
-            val usage = count to bytes
-            nextSubtreeBytes[folderId] = usage
-            return usage to chosen
-        }
-
-        for (folderId in affectedAncestors) {
-            if (folderId in nextChildren) {
-                recomputeFolder(folderId)
-            }
-        }
-
-        val (unsyncedCount, unmaterializedCount, syncState) = querySyncSummary(db)
-        _projection.value = Projection(
-            account = account,
-            activeById = nextActive,
-            childrenByParent = nextChildren,
-            coverByFolderId = nextCovers,
-            realFoldersWithVault = nextRealWithVault,
-            subtreeBytesByFolderId = nextSubtreeBytes,
-            unsyncedCount = unsyncedCount,
-            unmaterializedCount = unmaterializedCount,
-            syncState = syncState,
-        )
-    }
-
-    private fun reloadProjection(account: String, db: PikoTreeDatabase) {
-        val activeById = LinkedHashMap<String, NodeRecord>()
-        val rawChildren = LinkedHashMap<String, MutableList<NodeRecord>>()
-        db.query(
-            """
-            SELECT node_id, kind, parent_ref, name, size, gcid, source, meta_json, restored_file_id,
-                   created_at, updated_at, updated_clock, updated_actor, deleted_at, deleted_clock, deleted_actor
-            FROM vault_nodes
-            WHERE deleted_at IS NULL
-            ORDER BY created_at ASC, node_id ASC
-            """.trimIndent(),
-        ).use { cursor ->
-            while (cursor.next()) {
-                val node = parseNodeRow(cursor) ?: continue
-                activeById[node.nodeId] = node
-                rawChildren.getOrPut(node.parentFolderId) { ArrayList() } += node
-            }
-        }
-
-        val reachableActive = LinkedHashMap<String, NodeRecord>(activeById.size)
-        for (node in activeById.values) {
-            var parent = node.parentFolderId
-            var valid = true
-            val seen = HashSet<String>()
-            while (VirtualVaultLocation.isVirtualFolder(parent)) {
-                if (!seen.add(parent)) {
-                    valid = false
-                    break
-                }
-                val pNode = VirtualVaultLocation.nodeIdOf(parent)?.let { activeById[it] }
-                if (pNode == null || !pNode.isFolder) {
-                    valid = false
-                    break
-                }
-                parent = pNode.parentFolderId
-            }
-            if (valid) reachableActive[node.nodeId] = node
-        }
-
-        val childrenByParent = LinkedHashMap<String, List<NodeRecord>>()
-        val realFoldersWithVault = LinkedHashSet<String>()
-        for ((parentFolderId, list) in rawChildren) {
-            val filtered = list.filter { it.nodeId in reachableActive }
-            if (filtered.isEmpty()) continue
-            childrenByParent[parentFolderId] = filtered
-            if (!VirtualVaultLocation.isVirtualFolder(parentFolderId)) {
-                if (filtered.any { it.isFolder || it.restoredFileId == null }) {
-                    realFoldersWithVault += parentFolderId
-                }
-            }
-        }
-
-        val coverByFolderId = HashMap<String, String>()
-        val subtreeBytesByFolderId = HashMap<String, Pair<Int, Long>>()
-
-        val visiting = HashSet<String>()
-        fun computeFolderMetrics(folderId: String): Pair<Pair<Int, Long>, String?> {
-            subtreeBytesByFolderId[folderId]?.let { cached ->
-                return cached to coverByFolderId[folderId]
-            }
-            if (!visiting.add(folderId)) return (0 to 0L) to null
-            var count = 0
-            var bytes = 0L
-            var firstVideoCover: String? = null
-            var firstImageCover: String? = null
-            val kids = childrenByParent[folderId].orEmpty()
-            for (child in kids) {
-                if (!child.isFolder) {
-                    if (child.restoredFileId == null) {
-                        count += 1
-                        bytes += child.size
-                        val tok = fileCoverToken(child)
-                        if (tok != null) {
-                            if (tok.startsWith("img:")) {
-                                if (firstImageCover == null) firstImageCover = tok
-                            } else if (firstVideoCover == null) {
-                                firstVideoCover = tok
-                            }
-                        }
-                    }
-                }
-            }
-            for (child in kids) {
-                if (child.isFolder) {
-                    val (subUsage, subCover) = computeFolderMetrics(child.virtualFolderId)
-                    count += subUsage.first
-                    bytes += subUsage.second
-                    if (subCover != null) {
-                        if (subCover.startsWith("img:")) {
-                            if (firstImageCover == null) firstImageCover = subCover
-                        } else if (firstVideoCover == null) {
-                            firstVideoCover = subCover
-                        }
-                    }
-                }
-            }
-            visiting.remove(folderId)
-            val chosenCover = firstVideoCover ?: firstImageCover
-            if (chosenCover != null) coverByFolderId[folderId] = chosenCover
-            val usage = count to bytes
-            subtreeBytesByFolderId[folderId] = usage
-            return usage to chosenCover
-        }
-
-        for (folderId in childrenByParent.keys) {
-            computeFolderMetrics(folderId)
-        }
-
-        val (unsyncedCount, unmaterializedCount, syncState) = querySyncSummary(db)
-        _projection.value = Projection(
-            account = account,
-            activeById = reachableActive,
-            childrenByParent = childrenByParent,
-            coverByFolderId = coverByFolderId,
-            realFoldersWithVault = realFoldersWithVault,
-            subtreeBytesByFolderId = subtreeBytesByFolderId,
-            unsyncedCount = unsyncedCount,
-            unmaterializedCount = unmaterializedCount,
-            syncState = syncState,
-        )
     }
 
     private fun loadKnownBatchIds(db: PikoTreeDatabase): Set<String> {
@@ -2086,6 +2908,49 @@ class AccountVaultLedger(
             }
         }
         return ids
+    }
+
+    private fun readBatchMetaWhere(
+        db: PikoTreeDatabase,
+        whereClause: String,
+        params: List<Any?>,
+    ): List<BatchMeta> {
+        val out = ArrayList<BatchMeta>()
+        db.query(
+            """
+            SELECT batch_id, actor_id, actor_seq, logical_clock, parents_json, materialized
+            FROM vault_batches
+            $whereClause
+            ORDER BY logical_clock ASC, actor_id ASC, actor_seq ASC, batch_id ASC
+            """.trimIndent(),
+            params,
+        ).use { cursor ->
+            while (cursor.next()) {
+                val batchId = cursor.string(0) ?: continue
+                val actorId = cursor.string(1) ?: continue
+                val actorSeq = cursor.long(2) ?: 0L
+                val logicalClock = cursor.long(3) ?: 0L
+                val parents = runCatching {
+                    json.decodeFromString(stringListSerializer, cursor.string(4).orEmpty())
+                }.getOrDefault(emptyList())
+                val materialized = (cursor.long(5) ?: 1L) != 0L
+                out += BatchMeta(
+                    batchId = batchId,
+                    actorId = actorId,
+                    actorSeq = actorSeq,
+                    logicalClock = logicalClock,
+                    parents = parents,
+                    materialized = materialized,
+                )
+            }
+        }
+        return out
+    }
+
+    private fun loadBatchOpsInTx(db: PikoTreeDatabase, batchId: String): List<VaultOp>? {
+        val raw = db.scalarString("SELECT ops_json FROM vault_batches WHERE batch_id = ?", listOf(batchId))
+            ?: return null
+        return runCatching { json.decodeFromString(opListSerializer, raw) }.getOrNull()
     }
 
     private fun readBatchesWhere(
@@ -2145,24 +3010,34 @@ class AccountVaultLedger(
         return out
     }
 
-    private fun sortTopologically(batches: List<Pair<String, VaultOpBatch>>): List<Pair<String, VaultOpBatch>> {
-        val byId = batches.associateBy { it.second.batchId }
-        val sortedByClock = batches.sortedWith(
-            compareBy<Pair<String, VaultOpBatch>> { it.second.logicalClock }
-                .thenBy { it.second.actorId }
-                .thenBy { it.second.actorSeq }
-                .thenBy { it.second.batchId },
-        )
-        val visited = HashSet<String>()
-        val result = ArrayList<Pair<String, VaultOpBatch>>(batches.size)
-        fun visit(item: Pair<String, VaultOpBatch>) {
-            if (!visited.add(item.second.batchId)) return
-            for (parentId in item.second.parents.sorted()) {
-                byId[parentId]?.let(::visit)
+    private fun sortBatchMetaTopologically(batches: List<BatchMeta>): List<BatchMeta> {
+        if (batches.size <= 1) return batches
+        val byId = batches.associateBy { it.batchId }
+        val sortedByClock = batches.sortedWith(BATCH_META_ORDER)
+        val visited = HashSet<String>(batches.size * 2)
+        val result = ArrayList<BatchMeta>(batches.size)
+        // Iterative post-order DFS to prevent StackOverflowError on deep 14,000+ batch linear chains!
+        val stack = ArrayDeque<Pair<BatchMeta, Boolean>>()
+        for (start in sortedByClock) {
+            if (start.batchId in visited) continue
+            stack.addLast(start to false)
+            while (stack.isNotEmpty()) {
+                val (item, expanded) = stack.removeLast()
+                if (expanded) {
+                    result += item
+                    continue
+                }
+                if (!visited.add(item.batchId)) continue
+                stack.addLast(item to true)
+                val parents = item.parents.sorted()
+                for (i in parents.lastIndex downTo 0) {
+                    val parent = byId[parents[i]]
+                    if (parent != null && parent.batchId !in visited) {
+                        stack.addLast(parent to false)
+                    }
+                }
             }
-            result += item
         }
-        sortedByClock.forEach(::visit)
         return result
     }
 
@@ -2174,7 +3049,11 @@ class AccountVaultLedger(
         }
         private val stringListSerializer = ListSerializer(String.serializer())
         private val opListSerializer = ListSerializer(VaultOp.serializer())
-        private val checkpointNodeListSerializer = ListSerializer(VaultCheckpointNode.serializer())
+        private val BATCH_META_ORDER: Comparator<BatchMeta> =
+            compareBy<BatchMeta> { it.logicalClock }
+                .thenBy { it.actorId }
+                .thenBy { it.actorSeq }
+                .thenBy { it.batchId }
 
         fun encodeBatch(batch: VaultOpBatch): String =
             json.encodeToString(VaultOpBatch.serializer(), batch)
@@ -2216,24 +3095,14 @@ class AccountVaultLedger(
             nodes: List<VaultCheckpointNode>,
         ): String {
             val sortedNodes = nodes.sortedBy { it.nodeId }
-            val canonical = buildString {
-                append(logicalClock).append('|').append(actorId).append('|')
-                append(coveredBatchIds.sorted().joinToString(",")).append('|')
-                append(leafBatchIds.sorted().joinToString(",")).append('|')
-                append(json.encodeToString(checkpointNodeListSerializer, sortedNodes))
+            return VaultSnapshotStreaming.computeDigestStreaming(
+                logicalClock = logicalClock,
+                actorId = actorId,
+                coveredBatchIds = coveredBatchIds,
+                leafBatchIds = leafBatchIds,
+            ) { consumer ->
+                consumer(sortedNodes.iterator())
             }
-            val bytes = canonical.encodeToByteArray()
-            return PikPakHash.fromSource(Buffer().apply { write(bytes) }, bytes.size.toLong()).lowercase()
-        }
-
-        private fun opNodeIdOf(op: VaultOp): String = when (op) {
-            is VaultOp.UpsertFolder -> op.nodeId
-            is VaultOp.UpsertFile -> op.nodeId
-            is VaultOp.RenameNode -> op.nodeId
-            is VaultOp.MoveNode -> op.nodeId
-            is VaultOp.DeleteNode -> op.nodeId
-            is VaultOp.MarkRestored -> op.nodeId
-            is VaultOp.RestoreSnapshot -> ""
         }
 
         private fun toParentRef(folderId: String): String =
