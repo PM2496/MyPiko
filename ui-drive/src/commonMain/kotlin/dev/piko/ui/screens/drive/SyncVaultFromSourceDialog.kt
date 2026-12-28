@@ -12,6 +12,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
@@ -185,7 +187,9 @@ internal fun SyncVaultFromSourceDialog(
         },
         text = {
             Column(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(
@@ -238,6 +242,7 @@ internal fun SyncVaultFromSourceDialog(
                     }
 
                     else -> {
+                        if (!syncing) {
                         if (sources.size > 1) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -580,6 +585,7 @@ internal fun SyncVaultFromSourceDialog(
                                     null
                                 },
                             )
+                        }
                         }
                     }
                 }
