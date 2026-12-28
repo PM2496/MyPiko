@@ -1369,6 +1369,42 @@ class AccountVaultLedger(
         }
     }
 
+    /** Returns the set of `ShareInfo.newIds` already processed for `(shareId, targetFolderId)`. */
+    fun getShareSeenNewIds(shareId: String, targetFolderId: String): Set<String> {
+        val cleanId = shareId.trim()
+        if (cleanId.isEmpty()) return emptySet()
+        val db = activeDbOrNull() ?: return emptySet()
+        return runCatching {
+            db.readTransaction {
+                db.scalarString(
+                    "SELECT value FROM vault_ledger_meta WHERE key = ?",
+                    listOf("share_sync_seen_new_ids:$cleanId:$targetFolderId"),
+                )?.split(',')?.mapNotNullTo(HashSet()) { it.trim().takeIf(String::isNotEmpty) }.orEmpty()
+            }
+        }.getOrDefault(emptySet())
+    }
+
+    /** Persists the latest processed `ShareInfo.newIds` snapshot so stale unread tags aren't re-crawled. */
+    fun saveShareSeenNewIds(shareId: String, targetFolderId: String, newIds: Collection<String>) {
+        val cleanId = shareId.trim()
+        if (cleanId.isEmpty()) return
+        val db = activeDbOrNull() ?: return
+        val encoded = newIds.asSequence().map(String::trim).filter(String::isNotEmpty).distinct().sorted().joinToString(",")
+        runCatching {
+            db.transaction {
+                val key = "share_sync_seen_new_ids:$cleanId:$targetFolderId"
+                if (encoded.isEmpty()) {
+                    db.execute("DELETE FROM vault_ledger_meta WHERE key = ?", listOf(key))
+                } else {
+                    db.execute(
+                        "INSERT OR REPLACE INTO vault_ledger_meta(key, value) VALUES (?, ?)",
+                        listOf(key, encoded),
+                    )
+                }
+            }
+        }
+    }
+
     /** Returns all local `shareId:targetFolderId -> autoId` watermarks for cloud multi-device sync. */
     fun listAllShareSyncCursors(): Map<String, Long> {
         val db = activeDbOrNull() ?: return emptyMap()

@@ -1498,6 +1498,142 @@ class VaultOpsSyncResilienceAndScaleTest {
                 VaultSourceOrganizer.executeGroupBySource(ledgerA, acct, dupPlan, nowMs = 50L).getOrThrow()
                 assertTrue(repoA.isFolderGone("vdir:dupEmpty"), "Deleted duplicate shell should now be reported as gone")
                 assertFalse(repoA.isFolderGone("vdir:dupReal"), "Canonical non-empty group folder must remain active")
+
+                // Verify ascending review/all catches trailing autoId > cursor, global shareUpdates()
+                // fallback rescues timed-out review/all, and seen-newIds avoids re-scanning stale newIds.
+                val ascShareId = "AscOrderShare88"
+                val rRoot = "VN9999999999aaaaaa00000001"
+                val rOld = "VN9999999999aaaaaa00000002"
+                val rNew = "VN9999999999aaaaaa00000003"
+                val rFallback = "VN9999999999aaaaaa00000004"
+                ledgerA.saveShareSyncCursor(ascShareId, anchor.id, 600L)
+                var failPerShareFeed = false
+                val ascListed = Collections.synchronizedList(mutableListOf<String>())
+                val ascSource = object : dev.piko.shared.state.ShareTreeDataSource {
+                    override suspend fun shareInfo(shareId: String, passCode: String): Result<ShareInfo> =
+                        Result.success(
+                            ShareInfo(
+                                shareStatus = ShareStatus.OK,
+                                passCodeToken = "tok",
+                                title = "AscShare",
+                                fileNum = "1",
+                                files = listOf(FileStat(kind = FileKind.FOLDER, id = rRoot, parentId = "", name = "AscShare")),
+                                nextPageToken = "",
+                                isFollow = true,
+                                newIds = listOf(rOld),
+                            ),
+                        )
+
+                    override suspend fun shareFolderPage(
+                        shareId: String,
+                        passCodeToken: String,
+                        parentId: String,
+                        pageToken: String,
+                    ): Result<ShareFolderPage> {
+                        ascListed += parentId
+                        val files = when (parentId) {
+                            rRoot -> listOf(
+                                FileStat(kind = FileKind.FOLDER, id = rOld, parentId = rRoot, name = "OldSub"),
+                                FileStat(kind = FileKind.FOLDER, id = rNew, parentId = rRoot, name = "NewSub"),
+                                FileStat(kind = FileKind.FOLDER, id = rFallback, parentId = rRoot, name = "FallbackSub"),
+                            )
+                            rNew -> listOf(
+                                FileStat(kind = FileKind.FILE, id = "fAscNew", parentId = rNew, name = "asc_new.mp4", size = "777", hash = "GCID_ASC_NEW"),
+                            )
+                            rFallback -> listOf(
+                                FileStat(kind = FileKind.FILE, id = "fFbNew", parentId = rFallback, name = "fb_new.mp4", size = "888", hash = "GCID_FB_NEW"),
+                            )
+                            else -> emptyList()
+                        }
+                        return Result.success(ShareFolderPage(files = files, nextPageToken = ""))
+                    }
+
+                    override suspend fun shareUpdatesForShare(
+                        shareId: String,
+                        pageToken: String,
+                        pageSize: Int,
+                    ): Result<ShareUpdateListPage> {
+                        if (failPerShareFeed) return Result.failure(RuntimeException("Socket timeout"))
+                        // Ascending order: oldest (500) -> cursor (600) -> brand-new trailing record (700)!
+                        return Result.success(
+                            ShareUpdateListPage(
+                                code = 0,
+                                records = listOf(
+                                    ShareUpdateRecord(autoId = 500L, shareId = shareId, folderPath = "/$rRoot/$rOld", folderName = "OldSub"),
+                                    ShareUpdateRecord(autoId = 600L, shareId = shareId, folderPath = "/$rRoot/$rOld", folderName = "OldSub"),
+                                    ShareUpdateRecord(autoId = 700L, shareId = shareId, folderPath = "/$rRoot/$rNew", folderName = "NewSub"),
+                                ),
+                                nextPageToken = "",
+                            ),
+                        )
+                    }
+
+                    override suspend fun shareUpdates(pageToken: String, pageSize: Int): Result<ShareUpdateListPage> =
+                        Result.success(
+                            ShareUpdateListPage(
+                                code = 0,
+                                records = listOf(
+                                    ShareUpdateRecord(autoId = 800L, shareId = ascShareId, folderPath = "/$rRoot/$rFallback", folderName = "FallbackSub"),
+                                ),
+                                nextPageToken = "",
+                            ),
+                        )
+
+                    override suspend fun restoreFromShare(
+                        shareId: String,
+                        passCodeToken: String,
+                        fileIds: List<String>,
+                        toParentId: String,
+                        ancestorIds: List<String>,
+                    ): Result<Unit> = Result.success(Unit)
+
+                    override suspend fun createFolder(parentId: String, name: String): Result<String> =
+                        Result.success("stub-$name")
+                }
+
+                // 1) Ascending page catches trailing autoId=700 even though 500 <= cursor(600) came first!
+                val ascOut1 = VaultShareIncrementalSync.syncShareIntoFolder(
+                    ledger = ledgerA,
+                    account = acct,
+                    dataSource = ascSource,
+                    targetFolderId = anchor.id,
+                    targetFolderName = "PackFromShared",
+                    shareId = ascShareId,
+                    mode = VaultShareIncrementalSync.SyncMode.FAST_UPDATES,
+                    fallbackToFullScanIfNoFeed = false,
+                ).getOrThrow()
+                assertEquals(1, ascOut1.addedFiles, "Ascending feed must capture trailing autoId=700")
+                assertEquals(700L, ledgerA.getShareSyncCursor(ascShareId, anchor.id))
+
+                // 2) Second run with same stale newIds=[rOld] and no new autoId -> 0 folders scanned!
+                ascListed.clear()
+                val ascOut2 = VaultShareIncrementalSync.syncShareIntoFolder(
+                    ledger = ledgerA,
+                    account = acct,
+                    dataSource = ascSource,
+                    targetFolderId = anchor.id,
+                    targetFolderName = "PackFromShared",
+                    shareId = ascShareId,
+                    mode = VaultShareIncrementalSync.SyncMode.FAST_UPDATES,
+                    fallbackToFullScanIfNoFeed = false,
+                ).getOrThrow()
+                assertEquals(0, ascOut2.foldersScanned, "Stale newIds should not trigger redundant re-scan")
+                assertTrue(ascListed.isEmpty(), "Caught-up sync with stale newIds should make zero folder listings")
+
+                // 3) Per-share review/all timeout -> global shareUpdates() fallback catches autoId=800!
+                failPerShareFeed = true
+                val ascOut3 = VaultShareIncrementalSync.syncShareIntoFolder(
+                    ledger = ledgerA,
+                    account = acct,
+                    dataSource = ascSource,
+                    targetFolderId = anchor.id,
+                    targetFolderName = "PackFromShared",
+                    shareId = ascShareId,
+                    mode = VaultShareIncrementalSync.SyncMode.FAST_UPDATES,
+                    fallbackToFullScanIfNoFeed = false,
+                ).getOrThrow()
+                assertEquals(1, ascOut3.addedFiles, "Global shareUpdates() fallback should rescue timed-out review/all")
+                assertEquals(800L, ledgerA.getShareSyncCursor(ascShareId, anchor.id))
             } finally {
                 repoA.durableStore?.close()
                 repoB.durableStore?.close()

@@ -43,7 +43,8 @@ object VaultShareIncrementalSync {
     private const val DEFAULT_CONCURRENCY = 6
     private const val MAX_CONCURRENCY = 8
     private const val PIPELINE_CAPACITY = 2
-    private const val MAX_UPDATE_PAGES = 4
+    private const val MAX_UPDATE_PAGES = 8
+    private const val MAX_GLOBAL_FALLBACK_PAGES = 3
     private const val UPDATE_PAGE_SIZE = 50
     private const val DEAD_FORMAT_ABORT_THRESHOLD = 18
     private const val FIRST_RUN_TIME_SAFETY_MARGIN_MS = 24L * 60L * 60L * 1000L
@@ -536,6 +537,7 @@ object VaultShareIncrementalSync {
                 var reachedWatermark = false
                 var skippedOldByTime = 0
                 var feedCallSucceeded = false
+                var usedGlobalFallback = false
                 var feedError: String? = null
                 while (pageIdx < MAX_UPDATE_PAGES && !reachedWatermark) {
                     currentCoroutineContext().ensureActive()
@@ -546,18 +548,32 @@ object VaultShareIncrementalSync {
                     }
                     feedCallSucceeded = true
                     if (page.records.isEmpty()) break
+                    // PikPak's `/review/all` commonly returns records in ASCENDING (oldest-first) autoId
+                    // order, NOT descending! Only break early when a page is genuinely descending; for
+                    // ascending/unsorted pages, filter with `continue` so trailing new updates aren't missed!
+                    val firstPositiveAutoId = page.records.firstOrNull { it.autoId > 0L }?.autoId ?: 0L
+                    val lastPositiveAutoId = page.records.lastOrNull { it.autoId > 0L }?.autoId ?: 0L
+                    val isDescendingPage = page.records.size >= 2 && firstPositiveAutoId > lastPositiveAutoId
                     for (rec in page.records) {
                         if (rec.autoId > highestUpdateAutoId) highestUpdateAutoId = rec.autoId
                         if (lastCursor != null && rec.autoId > 0L && rec.autoId <= lastCursor) {
-                            reachedWatermark = true
-                            break
+                            if (isDescendingPage) {
+                                reachedWatermark = true
+                                break
+                            } else {
+                                continue
+                            }
                         }
                         if (firstRunCutoffMs != null) {
                             val recMs = parseTimestampMillis(rec.updatedAt) ?: parseTimestampMillis(rec.createdAt)
                             if (recMs != null && recMs < firstRunCutoffMs) {
                                 skippedOldByTime++
-                                reachedWatermark = true
-                                break
+                                if (isDescendingPage) {
+                                    reachedWatermark = true
+                                    break
+                                } else {
+                                    continue
+                                }
                             }
                         }
                         collectedRecords += rec
@@ -567,9 +583,39 @@ object VaultShareIncrementalSync {
                     if (pageToken.isEmpty()) break
                 }
 
+                // Fallback to PikPak's fast global recent updates feed (`/share_updates/v1/review`)
+                // whenever per-share `/review/all` times out or fails on slow shares.
+                if (!feedCallSucceeded) {
+                    var globalToken = ""
+                    var globalPageIdx = 0
+                    while (globalPageIdx < MAX_GLOBAL_FALLBACK_PAGES) {
+                        currentCoroutineContext().ensureActive()
+                        val gPage = dataSource.shareUpdates(pageToken = globalToken, pageSize = UPDATE_PAGE_SIZE).getOrNull()
+                            ?: break
+                        usedGlobalFallback = true
+                        feedCallSucceeded = true
+                        if (gPage.records.isEmpty()) break
+                        for (rec in gPage.records) {
+                            if (rec.shareId != cleanShareId) continue
+                            if (rec.autoId > highestUpdateAutoId) highestUpdateAutoId = rec.autoId
+                            if (lastCursor != null && rec.autoId > 0L && rec.autoId <= lastCursor) continue
+                            collectedRecords += rec
+                        }
+                        globalToken = gPage.nextPageToken
+                        globalPageIdx++
+                        if (globalToken.isEmpty()) break
+                    }
+                }
+
                 serverUpdatesChecked = collectedRecords.size
-                val hasNewIds = info.newIds.isNotEmpty()
-                serverUpdatesAvailable = collectedRecords.isNotEmpty() || hasNewIds ||
+                val previouslySeenNewIds = if (lastCursor != null) {
+                    ledger.getShareSeenNewIds(cleanShareId, targetFolderId)
+                } else {
+                    emptySet()
+                }
+                val unseenNewIds = info.newIds.filterNotTo(HashSet()) { it in previouslySeenNewIds }
+                val hasUnseenNewIds = unseenNewIds.isNotEmpty()
+                serverUpdatesAvailable = collectedRecords.isNotEmpty() || hasUnseenNewIds ||
                     (feedCallSucceeded && (lastCursor != null || skippedOldByTime > 0))
 
                 for (rec in collectedRecords) {
@@ -612,7 +658,8 @@ object VaultShareIncrementalSync {
                     TAG,
                     "Fast-update feed: share=${maskShareId(cleanShareId)}, pages=$pageIdx, records=$serverUpdatesChecked, " +
                         "skippedOldByTime=$skippedOldByTime, cutoffMs=$firstRunCutoffMs, uniquePaths=${uniquePathVariants.size}, " +
-                        "newIds=${info.newIds.size}, cursor=$lastCursor, feedErr=$feedError, sample=[$sampleDiag]",
+                        "newIds=${unseenNewIds.size}/${info.newIds.size}, cursor=$lastCursor, globalFallback=$usedGlobalFallback, " +
+                        "feedErr=$feedError, sample=[$sampleDiag]",
                 )
 
                 // Pre-index both root folders AND (when singleRootFolder != null) its immediate children
@@ -624,7 +671,7 @@ object VaultShareIncrementalSync {
                         add(f.id)
                     }
                 }
-                val singleRootChildren = if (singleRootFolder != null && (uniquePathVariants.isNotEmpty() || hasNewIds)) {
+                val singleRootChildren = if (singleRootFolder != null && (uniquePathVariants.isNotEmpty() || hasUnseenNewIds)) {
                     listRemoteFolderAllPages(singleRootFolder.id)
                 } else {
                     emptyList()
@@ -808,12 +855,12 @@ object VaultShareIncrementalSync {
                     }
                 }
 
-                // Also seed any folders/files marked in ShareInfo.newIds (check BOTH root and singleRootFolder!).
-                if (hasNewIds) {
+                // Also seed any folders/files marked in ShareInfo.newIds not yet processed in prior syncs!
+                if (hasUnseenNewIds) {
                     suspend fun seedNewIdsIn(parentRemoteId: String, parentRel: List<String>) {
                         val entries = listRemoteFolderAllPages(parentRemoteId)
                         for (stat in entries) {
-                            if (stat.id !in info.newIds) continue
+                            if (stat.id !in unseenNewIds) continue
                             if (stat.isFolder) {
                                 val nextRel = if (stripSingleRoot && parentRemoteId == "" && stat.id == singleRootFolder?.id) {
                                     emptyList()
@@ -874,7 +921,7 @@ object VaultShareIncrementalSync {
                 val shouldFallback = when {
                     queue.isNotEmpty() -> false
                     skippedOldByFolderMod > 0 -> false
-                    feedCallSucceeded && collectedRecords.isEmpty() && !hasNewIds && (lastCursor != null || skippedOldByTime > 0) -> false
+                    feedCallSucceeded && collectedRecords.isEmpty() && !hasUnseenNewIds && (lastCursor != null || skippedOldByTime > 0) -> false
                     else -> fallbackToFullScanIfNoFeed
                 }
                 if (shouldFallback) {
@@ -1144,6 +1191,9 @@ object VaultShareIncrementalSync {
 
             if (allowSaveCursor && highestUpdateAutoId > 0L && !hasSubfolderScope) {
                 ledger.saveShareSyncCursor(cleanShareId, targetFolderId, highestUpdateAutoId)
+            }
+            if (!hasSubfolderScope && (allowSaveCursor || foldersScanned > 0)) {
+                ledger.saveShareSeenNewIds(cleanShareId, targetFolderId, info.newIds)
             }
 
             reportProgress(shareTitle)

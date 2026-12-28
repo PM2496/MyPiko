@@ -226,6 +226,12 @@ interface ShareTreeDataSource {
     suspend fun unfollowShare(shareId: String): Result<Unit> =
         Result.failure(UnsupportedOperationException("unfollowShare not implemented"))
 
+    suspend fun shareUpdates(
+        pageToken: String = "",
+        pageSize: Int = 50,
+    ): Result<ShareUpdateListPage> =
+        Result.failure(UnsupportedOperationException("shareUpdates not implemented"))
+
     suspend fun shareUpdatesForShare(
         shareId: String,
         pageToken: String = "",
@@ -266,6 +272,12 @@ fun PikoDriveRepository.asShareTreeDataSource(): ShareTreeDataSource = object : 
 
     override suspend fun unfollowShare(shareId: String): Result<Unit> =
         this@asShareTreeDataSource.unfollowShare(shareId)
+
+    override suspend fun shareUpdates(
+        pageToken: String,
+        pageSize: Int,
+    ): Result<ShareUpdateListPage> =
+        this@asShareTreeDataSource.shareUpdates(pageToken, pageSize)
 
     override suspend fun shareUpdatesForShare(
         shareId: String,
