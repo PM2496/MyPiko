@@ -20,6 +20,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * High-efficiency on-demand incremental updater for reference-saved PikPak share links.
@@ -46,6 +47,10 @@ object VaultShareIncrementalSync {
     private const val MAX_UPDATE_PAGES = 8
     private const val MAX_GLOBAL_FALLBACK_PAGES = 3
     private const val UPDATE_PAGE_SIZE = 50
+    private const val MAX_FOLLOWED_SHARES_PAGES = 10
+    private const val FOLLOWED_SHARES_PAGE_SIZE = 50
+    private const val DEFAULT_FEED_PAGE_TIMEOUT_MS = 35_000L
+    private const val PROBE_FEED_TIMEOUT_MS = 10_000L
     private const val DEAD_FORMAT_ABORT_THRESHOLD = 18
     private const val FIRST_RUN_TIME_SAFETY_MARGIN_MS = 24L * 60L * 60L * 1000L
 
@@ -77,6 +82,40 @@ object VaultShareIncrementalSync {
     ): PreloadedFolderSkeleton = withContext(Dispatchers.Default) {
         val (folders, scope) = ledger.loadSubtreeFolderSkeleton(folderId)
         PreloadedFolderSkeleton(folders, scope)
+    }
+
+    /**
+     * Fetches the account's followed shares (`GET /share_updates/v1/follow/list`) once per batch (~0.3s)
+     * and returns `shareId -> shareUpdateTime`. Unchanged links skip slow per-share `/review/all` calls
+     * completely in 0 ms!
+     */
+    suspend fun preloadFollowedShareUpdateTimes(
+        dataSource: ShareTreeDataSource,
+    ): Map<String, String> = withContext(Dispatchers.Default) {
+        val start = TimeSource.Monotonic.markNow()
+        val out = LinkedHashMap<String, String>()
+        var pageToken = ""
+        var pages = 0
+        while (pages < MAX_FOLLOWED_SHARES_PAGES) {
+            currentCoroutineContext().ensureActive()
+            val page = dataSource.followedShares(pageToken = pageToken, pageSize = FOLLOWED_SHARES_PAGE_SIZE)
+                .getOrNull() ?: break
+            pages++
+            for (share in page.shares) {
+                val id = share.shareId.trim()
+                val updateTime = share.shareUpdateTime.trim()
+                if (id.isNotEmpty() && updateTime.isNotEmpty()) {
+                    out[id] = updateTime
+                }
+            }
+            pageToken = page.nextPageToken
+            if (pageToken.isEmpty() || page.shares.isEmpty()) break
+        }
+        PikoLog.i(
+            TAG,
+            "Preloaded followed share update times: count=${out.size}, pages=$pages, elapsedMs=${start.elapsedNow().inWholeMilliseconds}",
+        )
+        out
     }
 
     data class RemoteSubfolderOption(
@@ -251,7 +290,9 @@ object VaultShareIncrementalSync {
             } else {
                 null
             }
-            val updatesPage = dataSource.shareUpdatesForShare(cleanShareId, pageToken = "", pageSize = UPDATE_PAGE_SIZE).getOrNull()
+            val updatesPage = withTimeoutOrNull(PROBE_FEED_TIMEOUT_MS) {
+                dataSource.shareUpdatesForShare(cleanShareId, pageToken = "", pageSize = UPDATE_PAGE_SIZE).getOrNull()
+            }
             val records = updatesPage?.records.orEmpty()
             val pendingSinceCursor = when {
                 lastCursor != null -> records.count { it.autoId > lastCursor }
@@ -305,6 +346,8 @@ object VaultShareIncrementalSync {
         preloadedFolderSkeleton: PreloadedFolderSkeleton? = null,
         preloadedLatestFileCreatedAtMs: Long? = null,
         usePreloadedLatestFileCreatedAt: Boolean = false,
+        preloadedFollowedUpdateTimes: Map<String, String>? = null,
+        feedPageTimeoutMs: Long = DEFAULT_FEED_PAGE_TIMEOUT_MS,
         nowMs: () -> Long = { Clock.System.now().toEpochMilliseconds() },
         onProgress: (SyncProgress) -> Unit = {},
     ): Result<SyncOutcome> = withContext(Dispatchers.Default) {
@@ -312,6 +355,51 @@ object VaultShareIncrementalSync {
             val startMark = TimeSource.Monotonic.markNow()
             val cleanShareId = shareId.trim()
             require(cleanShareId.isNotEmpty()) { "shareId must not be blank" }
+            val hasSubfolderScopeEarly = !selectedRootFolderIds.isNullOrEmpty()
+            val remoteShareUpdateTime: String? = if (!hasSubfolderScopeEarly) {
+                val map = preloadedFollowedUpdateTimes ?: if (mode == SyncMode.FAST_UPDATES) {
+                    preloadFollowedShareUpdateTimes(dataSource)
+                } else {
+                    emptyMap()
+                }
+                map[cleanShareId]?.trim()?.takeIf { it.isNotEmpty() }
+            } else {
+                null
+            }
+            val savedShareUpdateTime = if (!hasSubfolderScopeEarly) {
+                ledger.getShareSyncUpdateTime(cleanShareId, targetFolderId)
+            } else {
+                null
+            }
+            if (mode == SyncMode.FAST_UPDATES &&
+                !hasSubfolderScopeEarly &&
+                remoteShareUpdateTime != null &&
+                savedShareUpdateTime != null &&
+                remoteShareUpdateTime == savedShareUpdateTime
+            ) {
+                PikoLog.i(
+                    TAG,
+                    "Fast-update skipped via shareUpdateTime: share=${maskShareId(cleanShareId)}, " +
+                        "updateTime=$remoteShareUpdateTime, elapsedMs=${startMark.elapsedNow().inWholeMilliseconds}",
+                )
+                return@runSuspendCatching SyncOutcome(
+                    shareId = cleanShareId,
+                    shareTitle = cleanShareId,
+                    usedMode = SyncMode.FAST_UPDATES,
+                    serverUpdatesChecked = 0,
+                    serverUpdatesAvailable = true,
+                    fastPathUnresolvedCount = 0,
+                    followedNow = false,
+                    foldersScanned = 0,
+                    filesScanned = 0,
+                    addedFolders = 0,
+                    addedFiles = 0,
+                    skippedFiles = 0,
+                    batchesCommitted = 0,
+                    touchedFolders = emptySet(),
+                )
+            }
+
             val cleanPassCode = passCode.trim().ifBlank {
                 ledger.getSharePassCode(cleanShareId).orEmpty().ifBlank {
                     extractPassCodeFromUrl(sourceUrl).orEmpty()
@@ -484,6 +572,7 @@ object VaultShareIncrementalSync {
             var fastPathUnresolvedCount = 0
             var highestUpdateAutoId = 0L
             var allowSaveCursor = false
+            var allowSaveUpdateTime = false
 
             val effectiveConcurrency = concurrency.coerceIn(1, MAX_CONCURRENCY)
             val hasSubfolderScope = !selectedRootFolderIds.isNullOrEmpty()
@@ -541,7 +630,13 @@ object VaultShareIncrementalSync {
                 var feedError: String? = null
                 while (pageIdx < MAX_UPDATE_PAGES && !reachedWatermark) {
                     currentCoroutineContext().ensureActive()
-                    val pageRes = dataSource.shareUpdatesForShare(cleanShareId, pageToken = pageToken, pageSize = UPDATE_PAGE_SIZE)
+                    val pageRes = if (feedPageTimeoutMs > 0L) {
+                        withTimeoutOrNull(feedPageTimeoutMs) {
+                            dataSource.shareUpdatesForShare(cleanShareId, pageToken = pageToken, pageSize = UPDATE_PAGE_SIZE)
+                        } ?: Result.failure(RuntimeException("Feed page timed out after ${feedPageTimeoutMs}ms"))
+                    } else {
+                        dataSource.shareUpdatesForShare(cleanShareId, pageToken = pageToken, pageSize = UPDATE_PAGE_SIZE)
+                    }
                     val page = pageRes.getOrElse { err ->
                         feedError = "${err::class.simpleName}:${err.message?.take(60)}"
                         break
@@ -910,8 +1005,23 @@ object VaultShareIncrementalSync {
 
                 // Only advance cursor if we genuinely synced (either caught up with 0 new records, pruned
                 // old unchanged historical folders on first run, or resolved >=1 folder!).
+                val remoteUpdateMs = remoteShareUpdateTime?.let(::parseTimestampMillis)
+                val shareOlderThanLocalSave = collectedRecords.isEmpty() &&
+                    !hasUnseenNewIds &&
+                    remoteUpdateMs != null &&
+                    firstRunCutoffMs != null &&
+                    remoteUpdateMs < firstRunCutoffMs
+                if (shareOlderThanLocalSave) {
+                    serverUpdatesAvailable = true
+                }
                 allowSaveCursor = highestUpdateAutoId > 0L &&
                     (queue.isNotEmpty() || skippedOldByFolderMod > 0 || (collectedRecords.isEmpty() && (lastCursor != null || skippedOldByTime > 0)))
+                allowSaveUpdateTime = remoteShareUpdateTime != null && (
+                    allowSaveCursor ||
+                        skippedOldByFolderMod > 0 ||
+                        shareOlderThanLocalSave ||
+                        (feedCallSucceeded && collectedRecords.isEmpty() && !hasUnseenNewIds && (lastCursor != null || skippedOldByTime > 0))
+                    )
 
                 if (collectedRecords.isNotEmpty() && queue.isEmpty() && skippedOldByFolderMod == 0) {
                     // Server returned update records, but NONE resolved -> mark fast feed unresolved so UI never lies!
@@ -921,6 +1031,7 @@ object VaultShareIncrementalSync {
                 val shouldFallback = when {
                     queue.isNotEmpty() -> false
                     skippedOldByFolderMod > 0 -> false
+                    shareOlderThanLocalSave -> false
                     feedCallSucceeded && collectedRecords.isEmpty() && !hasUnseenNewIds && (lastCursor != null || skippedOldByTime > 0) -> false
                     else -> fallbackToFullScanIfNoFeed
                 }
@@ -1192,7 +1303,10 @@ object VaultShareIncrementalSync {
             if (allowSaveCursor && highestUpdateAutoId > 0L && !hasSubfolderScope) {
                 ledger.saveShareSyncCursor(cleanShareId, targetFolderId, highestUpdateAutoId)
             }
-            if (!hasSubfolderScope && (allowSaveCursor || foldersScanned > 0)) {
+            if (!hasSubfolderScope && remoteShareUpdateTime != null && (allowSaveUpdateTime || usedMode == SyncMode.FULL_SCAN)) {
+                ledger.saveShareSyncUpdateTime(cleanShareId, targetFolderId, remoteShareUpdateTime)
+            }
+            if (!hasSubfolderScope && (allowSaveCursor || allowSaveUpdateTime || foldersScanned > 0)) {
                 ledger.saveShareSeenNewIds(cleanShareId, targetFolderId, info.newIds)
             }
 

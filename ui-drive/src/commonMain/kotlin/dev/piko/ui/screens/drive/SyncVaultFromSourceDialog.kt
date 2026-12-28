@@ -700,9 +700,25 @@ internal fun SyncVaultFromSourceDialog(
                             var failedLinks = 0
                             var singleOutcome: VaultShareIncrementalSync.SyncOutcome? = null
 
-                            // Preload the virtual folder skeleton once for the entire batch (saves N-1 SQLite queries).
+                            // Preload the virtual folder skeleton once for the entire batch (saves N-1 SQLite queries)
+                            // and fetch followed shares' `shareUpdateTime` once (~0.3s) so unchanged links skip `/review/all`!
+                            val sharedDataSource = driveRepo.asShareTreeDataSource()
                             val sharedSkeleton = if (!isSingle) {
                                 VaultShareIncrementalSync.preloadFolderSkeleton(targetLedger, folderId)
+                            } else {
+                                null
+                            }
+                            if (chosenSubfolders == null) {
+                                batchStepLabel = tr(
+                                    "正在检查已关注分享的最后更新时间…",
+                                    "Checking followed shares update timestamps…",
+                                    "フォロー済み共有の更新時刻を確認中…",
+                                    "팔로우한 공유의 최근 업데이트 시간 확인 중…",
+                                    "正在檢查已關注分享的最後更新時間…",
+                                )
+                            }
+                            val followedUpdateTimes = if (chosenSubfolders == null) {
+                                VaultShareIncrementalSync.preloadFollowedShareUpdateTimes(sharedDataSource)
                             } else {
                                 null
                             }
@@ -721,7 +737,7 @@ internal fun SyncVaultFromSourceDialog(
                                 val result = VaultShareIncrementalSync.syncShareIntoFolder(
                                     ledger = targetLedger,
                                     account = targetAccount,
-                                    dataSource = driveRepo.asShareTreeDataSource(),
+                                    dataSource = sharedDataSource,
                                     targetFolderId = folderId,
                                     targetFolderName = folderName,
                                     shareId = src.shareId,
@@ -734,6 +750,7 @@ internal fun SyncVaultFromSourceDialog(
                                     preloadedFolderSkeleton = sharedSkeleton,
                                     preloadedLatestFileCreatedAtMs = src.latestLocalCreatedAtMs,
                                     usePreloadedLatestFileCreatedAt = true,
+                                    preloadedFollowedUpdateTimes = followedUpdateTimes,
                                     onProgress = { progress = it },
                                 )
                                 result.onSuccess { outcome ->

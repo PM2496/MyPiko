@@ -9,6 +9,8 @@ import dev.piko.shared.sync.VaultOpsSyncOutcome
 import dev.piko.shared.work.PikoDurableStore
 import io.github.nihildigit.pikpak.FileKind
 import io.github.nihildigit.pikpak.FileStat
+import io.github.nihildigit.pikpak.FollowedShare
+import io.github.nihildigit.pikpak.FollowedShareListPage
 import io.github.nihildigit.pikpak.InMemorySessionStore
 import io.github.nihildigit.pikpak.PikPakClient
 import io.github.nihildigit.pikpak.PikPakHash
@@ -32,6 +34,7 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.time.TimeSource
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.io.Buffer
@@ -1448,29 +1451,37 @@ class VaultOpsSyncResilienceAndScaleTest {
                 val syncA = dev.piko.shared.sync.ShareSyncCursorSync(providerA, repoA, fakeRemote, scope, MutableStateFlow(true))
                 val syncB = dev.piko.shared.sync.ShareSyncCursorSync(providerB, repoB, fakeRemote, scope, MutableStateFlow(true))
 
-                // Device A saves two cursors and pushes to cloud.
+                // Device A saves two cursors + updateTimes and pushes to cloud.
                 ledgerA.saveShareSyncCursor("SH1", "vdir:f1", 100L)
                 ledgerA.saveShareSyncCursor("SH2", "vdir:f1", 200L)
-                // Monotonic guard: saving a lower autoId must not regress!
+                ledgerA.saveShareSyncUpdateTime("SH1", "vdir:f1", "2026-12-28T10:00:00Z")
+                // Monotonic guard: saving a lower autoId or older timestamp must not regress!
                 ledgerA.saveShareSyncCursor("SH1", "vdir:f1", 50L)
+                ledgerA.saveShareSyncUpdateTime("SH1", "vdir:f1", "2026-12-27T10:00:00Z")
                 assertEquals(100L, ledgerA.getShareSyncCursor("SH1", "vdir:f1"))
+                assertEquals("2026-12-28T10:00:00Z", ledgerA.getShareSyncUpdateTime("SH1", "vdir:f1"))
 
                 assertTrue(syncA.syncNow())
                 assertNotNull(cloudPayload)
 
-                // Device B has a higher cursor for SH1 and a brand-new SH3; syncing merges max(A, B) and pushes!
+                // Device B has a higher cursor & newer updateTime for SH1 and a brand-new SH3; syncing merges max(A, B) and pushes!
                 ledgerB.saveShareSyncCursor("SH1", "vdir:f1", 150L)
+                ledgerB.saveShareSyncUpdateTime("SH1", "vdir:f1", "2026-12-28T12:00:00Z")
                 ledgerB.saveShareSyncCursor("SH3", "vdir:f2", 300L)
+                ledgerB.saveShareSyncUpdateTime("SH3", "vdir:f2", "2026-12-28T09:00:00Z")
                 assertTrue(syncB.syncNow())
                 assertEquals(150L, ledgerB.getShareSyncCursor("SH1", "vdir:f1"))
                 assertEquals(200L, ledgerB.getShareSyncCursor("SH2", "vdir:f1"))
                 assertEquals(300L, ledgerB.getShareSyncCursor("SH3", "vdir:f2"))
+                assertEquals("2026-12-28T12:00:00Z", ledgerB.getShareSyncUpdateTime("SH1", "vdir:f1"))
 
-                // Device A pulls back the merged cloud state -> gets SH1=150 and SH3=300!
+                // Device A pulls back the merged cloud state -> gets SH1=150, newer updateTime, and SH3=300!
                 assertTrue(syncA.syncNow())
                 assertEquals(150L, ledgerA.getShareSyncCursor("SH1", "vdir:f1"))
                 assertEquals(200L, ledgerA.getShareSyncCursor("SH2", "vdir:f1"))
                 assertEquals(300L, ledgerA.getShareSyncCursor("SH3", "vdir:f2"))
+                assertEquals("2026-12-28T12:00:00Z", ledgerA.getShareSyncUpdateTime("SH1", "vdir:f1"))
+                assertEquals("2026-12-28T09:00:00Z", ledgerA.getShareSyncUpdateTime("SH3", "vdir:f2"))
 
                 // Future unsupported version in cloud must not be overwritten!
                 cloudPayload = """{"version":99,"cursors":{"SH1:vdir:f1":999}}"""
@@ -1634,6 +1645,173 @@ class VaultOpsSyncResilienceAndScaleTest {
                 ).getOrThrow()
                 assertEquals(1, ascOut3.addedFiles, "Global shareUpdates() fallback should rescue timed-out review/all")
                 assertEquals(800L, ledgerA.getShareSyncCursor(ascShareId, anchor.id))
+
+                // 4) FollowedShare.shareUpdateTime fast pre-check skips shareInfo + review/all completely
+                //    when unchanged (0 API calls), wakes up when shareUpdateTime advances, and cuts off
+                //    hanging review/all pages via feedPageTimeoutMs -> global fallback!
+                val utShareId = "UpdateTimeSkipShare99"
+                val utRoot = "VN8888888888bbbbbb00000001"
+                val utDir1 = "VN8888888888bbbbbb00000002"
+                val utDir2 = "VN8888888888bbbbbb00000003"
+                var currentRemoteUpdateTime = "2026-12-28T10:00:00Z"
+                var hangPerShareFeed = false
+                val shareInfoCalls = AtomicInteger(0)
+                val perShareFeedCalls = AtomicInteger(0)
+                val utSource = object : dev.piko.shared.state.ShareTreeDataSource {
+                    override suspend fun followedShares(pageToken: String, pageSize: Int): Result<FollowedShareListPage> =
+                        Result.success(
+                            FollowedShareListPage(
+                                code = 0,
+                                followCount = 1,
+                                shares = listOf(
+                                    FollowedShare(
+                                        shareId = utShareId,
+                                        shareName = "UTShare",
+                                        shareUpdateTime = currentRemoteUpdateTime,
+                                    ),
+                                ),
+                                nextPageToken = "",
+                            ),
+                        )
+
+                    override suspend fun shareInfo(shareId: String, passCode: String): Result<ShareInfo> {
+                        shareInfoCalls.incrementAndGet()
+                        return Result.success(
+                            ShareInfo(
+                                shareStatus = ShareStatus.OK,
+                                passCodeToken = "tok",
+                                title = "UTShare",
+                                fileNum = "1",
+                                files = listOf(FileStat(kind = FileKind.FOLDER, id = utRoot, parentId = "", name = "UTShare")),
+                                nextPageToken = "",
+                                isFollow = true,
+                            ),
+                        )
+                    }
+
+                    override suspend fun shareFolderPage(
+                        shareId: String,
+                        passCodeToken: String,
+                        parentId: String,
+                        pageToken: String,
+                    ): Result<ShareFolderPage> {
+                        val files = when (parentId) {
+                            utRoot -> listOf(
+                                FileStat(kind = FileKind.FOLDER, id = utDir1, parentId = utRoot, name = "Dir1"),
+                                FileStat(kind = FileKind.FOLDER, id = utDir2, parentId = utRoot, name = "Dir2"),
+                            )
+                            utDir1 -> listOf(
+                                FileStat(kind = FileKind.FILE, id = "fUt1", parentId = utDir1, name = "ut1.mp4", size = "111", hash = "GCID_UT_1"),
+                            )
+                            utDir2 -> listOf(
+                                FileStat(kind = FileKind.FILE, id = "fUt2", parentId = utDir2, name = "ut2.mp4", size = "222", hash = "GCID_UT_2"),
+                            )
+                            else -> emptyList()
+                        }
+                        return Result.success(ShareFolderPage(files = files, nextPageToken = ""))
+                    }
+
+                    override suspend fun shareUpdatesForShare(
+                        shareId: String,
+                        pageToken: String,
+                        pageSize: Int,
+                    ): Result<ShareUpdateListPage> {
+                        perShareFeedCalls.incrementAndGet()
+                        if (hangPerShareFeed) {
+                            delay(5_000L)
+                        }
+                        return Result.success(
+                            ShareUpdateListPage(
+                                code = 0,
+                                records = listOf(
+                                    ShareUpdateRecord(autoId = 1001L, shareId = shareId, folderPath = "/$utRoot/$utDir1", folderName = "Dir1"),
+                                ),
+                                nextPageToken = "",
+                            ),
+                        )
+                    }
+
+                    override suspend fun shareUpdates(pageToken: String, pageSize: Int): Result<ShareUpdateListPage> =
+                        Result.success(
+                            ShareUpdateListPage(
+                                code = 0,
+                                records = listOf(
+                                    ShareUpdateRecord(autoId = 1002L, shareId = utShareId, folderPath = "/$utRoot/$utDir2", folderName = "Dir2"),
+                                ),
+                                nextPageToken = "",
+                            ),
+                        )
+
+                    override suspend fun restoreFromShare(
+                        shareId: String,
+                        passCodeToken: String,
+                        fileIds: List<String>,
+                        toParentId: String,
+                        ancestorIds: List<String>,
+                    ): Result<Unit> = Result.success(Unit)
+
+                    override suspend fun createFolder(parentId: String, name: String): Result<String> =
+                        Result.success("stub-$name")
+                }
+
+                // First run: populates file 1 + persists shareUpdateTime.
+                val preloaded1 = VaultShareIncrementalSync.preloadFollowedShareUpdateTimes(utSource)
+                assertEquals("2026-12-28T10:00:00Z", preloaded1[utShareId])
+                val utOut1 = VaultShareIncrementalSync.syncShareIntoFolder(
+                    ledger = ledgerA,
+                    account = acct,
+                    dataSource = utSource,
+                    targetFolderId = anchor.id,
+                    targetFolderName = "PackFromShared",
+                    shareId = utShareId,
+                    mode = VaultShareIncrementalSync.SyncMode.FAST_UPDATES,
+                    fallbackToFullScanIfNoFeed = false,
+                    preloadedFollowedUpdateTimes = preloaded1,
+                ).getOrThrow()
+                assertEquals(1, utOut1.addedFiles)
+                assertEquals("2026-12-28T10:00:00Z", ledgerA.getShareSyncUpdateTime(utShareId, anchor.id))
+
+                // Second run with unchanged shareUpdateTime: ZERO shareInfo & ZERO shareUpdatesForShare calls!
+                shareInfoCalls.set(0)
+                perShareFeedCalls.set(0)
+                val utOut2 = VaultShareIncrementalSync.syncShareIntoFolder(
+                    ledger = ledgerA,
+                    account = acct,
+                    dataSource = utSource,
+                    targetFolderId = anchor.id,
+                    targetFolderName = "PackFromShared",
+                    shareId = utShareId,
+                    mode = VaultShareIncrementalSync.SyncMode.FAST_UPDATES,
+                    fallbackToFullScanIfNoFeed = false,
+                    preloadedFollowedUpdateTimes = preloaded1,
+                ).getOrThrow()
+                assertTrue(utOut2.serverUpdatesAvailable)
+                assertEquals(0, utOut2.foldersScanned)
+                assertEquals(0, shareInfoCalls.get(), "Unchanged shareUpdateTime must skip shareInfo completely")
+                assertEquals(0, perShareFeedCalls.get(), "Unchanged shareUpdateTime must skip review/all completely")
+
+                // Third run: shareUpdateTime advances AND per-share review/all hangs -> feedPageTimeoutMs cuts off
+                // fast (100ms instead of 5000ms) and global shareUpdates() fallback adds file 2 + updates watermark!
+                currentRemoteUpdateTime = "2026-12-28T14:00:00Z"
+                hangPerShareFeed = true
+                val preloaded2 = VaultShareIncrementalSync.preloadFollowedShareUpdateTimes(utSource)
+                val timeoutStart = TimeSource.Monotonic.markNow()
+                val utOut3 = VaultShareIncrementalSync.syncShareIntoFolder(
+                    ledger = ledgerA,
+                    account = acct,
+                    dataSource = utSource,
+                    targetFolderId = anchor.id,
+                    targetFolderName = "PackFromShared",
+                    shareId = utShareId,
+                    mode = VaultShareIncrementalSync.SyncMode.FAST_UPDATES,
+                    fallbackToFullScanIfNoFeed = false,
+                    preloadedFollowedUpdateTimes = preloaded2,
+                    feedPageTimeoutMs = 150L,
+                ).getOrThrow()
+                val timeoutElapsedMs = timeoutStart.elapsedNow().inWholeMilliseconds
+                assertEquals(1, utOut3.addedFiles, "Timeout fallback should add Dir2 file")
+                assertEquals("2026-12-28T14:00:00Z", ledgerA.getShareSyncUpdateTime(utShareId, anchor.id))
+                assertTrue(timeoutElapsedMs < 2_500L, "feedPageTimeoutMs should abort hanging feed fast (took ${timeoutElapsedMs}ms)")
             } finally {
                 repoA.durableStore?.close()
                 repoB.durableStore?.close()

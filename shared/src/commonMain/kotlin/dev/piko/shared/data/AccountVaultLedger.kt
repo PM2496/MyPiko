@@ -1470,6 +1470,116 @@ class AccountVaultLedger(
         }.getOrDefault(emptyMap())
     }
 
+    /** Reads the last verified `FollowedShare.shareUpdateTime` watermark for `(shareId, targetFolderId)`. */
+    fun getShareSyncUpdateTime(shareId: String, targetFolderId: String): String? {
+        val cleanId = shareId.trim()
+        if (cleanId.isEmpty()) return null
+        val db = activeDbOrNull() ?: return null
+        return runCatching {
+            db.readTransaction {
+                db.scalarString(
+                    "SELECT value FROM vault_ledger_meta WHERE key = ?",
+                    listOf("$SHARE_SYNC_UPDATE_TIME_KEY_PREFIX$cleanId:$targetFolderId"),
+                )?.trim()?.takeIf { it.isNotEmpty() }
+            }
+        }.getOrNull()
+    }
+
+    /** Persists the latest `FollowedShare.shareUpdateTime` watermark monotonically for `(shareId, targetFolderId)`. */
+    fun saveShareSyncUpdateTime(shareId: String, targetFolderId: String, shareUpdateTime: String) {
+        val cleanId = shareId.trim()
+        val cleanTime = shareUpdateTime.trim()
+        if (cleanId.isEmpty() || cleanTime.isEmpty()) return
+        val db = activeDbOrNull() ?: return
+        val account = _projection.value.account
+        var raised = false
+        runCatching {
+            db.transaction {
+                val key = "$SHARE_SYNC_UPDATE_TIME_KEY_PREFIX$cleanId:$targetFolderId"
+                val existing = db.scalarString(
+                    "SELECT value FROM vault_ledger_meta WHERE key = ?",
+                    listOf(key),
+                )?.trim()
+                if (isShareUpdateTimeNewer(cleanTime, existing)) {
+                    db.execute(
+                        "INSERT OR REPLACE INTO vault_ledger_meta(key, value) VALUES (?, ?)",
+                        listOf(key, cleanTime),
+                    )
+                    raised = true
+                }
+            }
+        }
+        if (raised && !account.isNullOrBlank()) {
+            _shareSyncCursorSignal.tryEmit(account)
+        }
+    }
+
+    /** Returns all local `shareId:targetFolderId -> shareUpdateTime` watermarks for cloud multi-device sync. */
+    fun listAllShareSyncUpdateTimes(): Map<String, String> {
+        val db = activeDbOrNull() ?: return emptyMap()
+        return runCatching {
+            db.readTransaction {
+                val out = LinkedHashMap<String, String>()
+                db.query(
+                    "SELECT key, value FROM vault_ledger_meta WHERE key LIKE ? ORDER BY key",
+                    listOf("$SHARE_SYNC_UPDATE_TIME_KEY_PREFIX%"),
+                ).use { cursor ->
+                    while (cursor.next()) {
+                        val rawKey = cursor.string(0) ?: continue
+                        if (!rawKey.startsWith(SHARE_SYNC_UPDATE_TIME_KEY_PREFIX)) continue
+                        val suffix = rawKey.removePrefix(SHARE_SYNC_UPDATE_TIME_KEY_PREFIX)
+                        val value = cursor.string(1)?.trim().orEmpty()
+                        if (suffix.isNotEmpty() && value.isNotEmpty()) {
+                            out[suffix] = value
+                        }
+                    }
+                }
+                out
+            }
+        }.getOrDefault(emptyMap())
+    }
+
+    /**
+     * Monotonically merges remote `shareId:targetFolderId -> shareUpdateTime` watermarks into local
+     * SQLite (keeping the newer timestamp per key) and returns the complete merged map.
+     */
+    fun mergeShareSyncUpdateTimes(remote: Map<String, String>): Map<String, String> {
+        val db = activeDbOrNull() ?: return emptyMap()
+        return runCatching {
+            db.transaction {
+                val merged = LinkedHashMap<String, String>()
+                db.query(
+                    "SELECT key, value FROM vault_ledger_meta WHERE key LIKE ? ORDER BY key",
+                    listOf("$SHARE_SYNC_UPDATE_TIME_KEY_PREFIX%"),
+                ).use { cursor ->
+                    while (cursor.next()) {
+                        val rawKey = cursor.string(0) ?: continue
+                        if (!rawKey.startsWith(SHARE_SYNC_UPDATE_TIME_KEY_PREFIX)) continue
+                        val suffix = rawKey.removePrefix(SHARE_SYNC_UPDATE_TIME_KEY_PREFIX)
+                        val value = cursor.string(1)?.trim().orEmpty()
+                        if (suffix.isNotEmpty() && value.isNotEmpty()) {
+                            merged[suffix] = value
+                        }
+                    }
+                }
+                for ((suffix, remoteTime) in remote) {
+                    val cleanSuffix = suffix.trim()
+                    val cleanTime = remoteTime.trim()
+                    if (cleanSuffix.isEmpty() || cleanTime.isEmpty()) continue
+                    val localTime = merged[cleanSuffix]
+                    if (isShareUpdateTimeNewer(cleanTime, localTime)) {
+                        merged[cleanSuffix] = cleanTime
+                        db.execute(
+                            "INSERT OR REPLACE INTO vault_ledger_meta(key, value) VALUES (?, ?)",
+                            listOf("$SHARE_SYNC_UPDATE_TIME_KEY_PREFIX$cleanSuffix", cleanTime),
+                        )
+                    }
+                }
+                merged
+            }
+        }.getOrDefault(emptyMap())
+    }
+
     /** Clears the saved update cursor for `(shareId, targetFolderId)`. */
     fun clearShareSyncCursor(shareId: String, targetFolderId: String) {
         val cleanId = shareId.trim()
@@ -1479,7 +1589,15 @@ class AccountVaultLedger(
             db.transaction {
                 db.execute(
                     "DELETE FROM vault_ledger_meta WHERE key = ?",
-                    listOf("share_sync_cursor_v2:$cleanId:$targetFolderId"),
+                    listOf("$SHARE_SYNC_CURSOR_KEY_PREFIX$cleanId:$targetFolderId"),
+                )
+                db.execute(
+                    "DELETE FROM vault_ledger_meta WHERE key = ?",
+                    listOf("$SHARE_SYNC_UPDATE_TIME_KEY_PREFIX$cleanId:$targetFolderId"),
+                )
+                db.execute(
+                    "DELETE FROM vault_ledger_meta WHERE key = ?",
+                    listOf("share_sync_seen_new_ids:$cleanId:$targetFolderId"),
                 )
             }
         }
@@ -3837,6 +3955,22 @@ class AccountVaultLedger(
 
     companion object {
         private const val SHARE_SYNC_CURSOR_KEY_PREFIX = "share_sync_cursor_v2:"
+        private const val SHARE_SYNC_UPDATE_TIME_KEY_PREFIX = "share_sync_update_time_v1:"
+
+        internal fun isShareUpdateTimeNewer(candidate: String, existing: String?): Boolean {
+            val cand = candidate.trim()
+            if (cand.isEmpty()) return false
+            val prev = existing?.trim()
+            if (prev.isNullOrEmpty()) return true
+            if (cand == prev) return false
+            val candMs = VaultShareIncrementalSync.parseTimestampMillis(cand)
+            val prevMs = VaultShareIncrementalSync.parseTimestampMillis(prev)
+            return if (candMs != null && prevMs != null) {
+                candMs > prevMs
+            } else {
+                cand > prev
+            }
+        }
         internal val json = Json {
             ignoreUnknownKeys = true
             encodeDefaults = true

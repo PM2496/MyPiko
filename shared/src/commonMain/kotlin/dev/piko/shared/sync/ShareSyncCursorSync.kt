@@ -55,6 +55,12 @@ class ShareSyncCursorSync(
     private data class Payload(
         val version: Int = SCHEMA_VERSION,
         val cursors: Map<String, Long> = emptyMap(),
+        val updateTimes: Map<String, String> = emptyMap(),
+    )
+
+    internal data class SyncState(
+        val cursors: Map<String, Long> = emptyMap(),
+        val updateTimes: Map<String, String> = emptyMap(),
     )
 
     @OptIn(FlowPreview::class)
@@ -114,30 +120,33 @@ class ShareSyncCursorSync(
 
     private suspend fun sync(account: String, ledger: AccountVaultLedger): Map<String, Long> {
         checkAccount(account)
-        val localBefore = ledger.listAllShareSyncCursors()
+        val localCursorsBefore = ledger.listAllShareSyncCursors()
+        val localUpdateTimesBefore = ledger.listAllShareSyncUpdateTimes()
         val text = remote.read(account)
         checkAccount(account)
-        val remoteCursors = if (text != null) {
-            decode(text) ?: run {
+        val remoteState = if (text != null) {
+            decodeState(text) ?: run {
                 PikoLog.w(TAG, "Remote share sync cursors file is malformed or unsupported version; preserving remote file")
-                return localBefore
+                return localCursorsBefore
             }
         } else {
-            emptyMap()
+            SyncState()
         }
-        val merged = ledger.mergeShareSyncCursors(remoteCursors)
-        val pushed = merged.isNotEmpty() && merged != remoteCursors
+        val mergedCursors = ledger.mergeShareSyncCursors(remoteState.cursors)
+        val mergedUpdateTimes = ledger.mergeShareSyncUpdateTimes(remoteState.updateTimes)
+        val hasAny = mergedCursors.isNotEmpty() || mergedUpdateTimes.isNotEmpty()
+        val pushed = hasAny && (mergedCursors != remoteState.cursors || mergedUpdateTimes != remoteState.updateTimes)
         if (pushed) {
             checkAccount(account)
-            remote.write(account, encode(merged), now())
+            remote.write(account, encode(mergedCursors, mergedUpdateTimes), now())
             checkAccount(account)
         }
         PikoLog.i(
             TAG,
-            "Share sync cursors synced: local=${localBefore.size}, remote=${if (text == null) "none" else remoteCursors.size.toString()}, " +
-                "merged=${merged.size}, pushed=$pushed",
+            "Share sync cursors synced: cursors(local=${localCursorsBefore.size}, remote=${if (text == null) "none" else remoteState.cursors.size.toString()}, merged=${mergedCursors.size}), " +
+                "updateTimes(local=${localUpdateTimesBefore.size}, remote=${if (text == null) "none" else remoteState.updateTimes.size.toString()}, merged=${mergedUpdateTimes.size}), pushed=$pushed",
         )
-        return merged
+        return mergedCursors
     }
 
     companion object {
@@ -151,24 +160,43 @@ class ShareSyncCursorSync(
             encodeDefaults = true
         }
 
-        internal fun encode(cursors: Map<String, Long>): String {
-            val sorted = LinkedHashMap<String, Long>(cursors.size)
+        internal fun encode(
+            cursors: Map<String, Long>,
+            updateTimes: Map<String, String> = emptyMap(),
+        ): String {
+            val sortedCursors = LinkedHashMap<String, Long>(cursors.size)
             for (k in cursors.keys.sorted()) {
                 val v = cursors[k] ?: continue
-                if (k.isNotBlank() && v > 0L) sorted[k] = v
+                if (k.isNotBlank() && v > 0L) sortedCursors[k] = v
             }
-            return json.encodeToString(Payload.serializer(), Payload(version = SCHEMA_VERSION, cursors = sorted))
+            val sortedUpdateTimes = LinkedHashMap<String, String>(updateTimes.size)
+            for (k in updateTimes.keys.sorted()) {
+                val v = updateTimes[k]?.trim() ?: continue
+                if (k.isNotBlank() && v.isNotEmpty()) sortedUpdateTimes[k] = v
+            }
+            return json.encodeToString(
+                Payload.serializer(),
+                Payload(version = SCHEMA_VERSION, cursors = sortedCursors, updateTimes = sortedUpdateTimes),
+            )
         }
 
-        internal fun decode(text: String): Map<String, Long>? {
+        internal fun decodeState(text: String): SyncState? {
             val payload = runCatching { json.decodeFromString(Payload.serializer(), text) }.getOrNull() ?: return null
             if (payload.version !in 1..SCHEMA_VERSION) return null
-            val out = LinkedHashMap<String, Long>(payload.cursors.size)
+            val cursors = LinkedHashMap<String, Long>(payload.cursors.size)
             for ((k, v) in payload.cursors) {
                 val clean = k.trim()
-                if (clean.isNotEmpty() && v > 0L) out[clean] = v
+                if (clean.isNotEmpty() && v > 0L) cursors[clean] = v
             }
-            return out
+            val updateTimes = LinkedHashMap<String, String>(payload.updateTimes.size)
+            for ((k, v) in payload.updateTimes) {
+                val cleanKey = k.trim()
+                val cleanVal = v.trim()
+                if (cleanKey.isNotEmpty() && cleanVal.isNotEmpty()) updateTimes[cleanKey] = cleanVal
+            }
+            return SyncState(cursors = cursors, updateTimes = updateTimes)
         }
+
+        internal fun decode(text: String): Map<String, Long>? = decodeState(text)?.cursors
     }
 }

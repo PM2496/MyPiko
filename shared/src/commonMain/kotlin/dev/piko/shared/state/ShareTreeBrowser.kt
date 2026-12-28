@@ -18,6 +18,7 @@ import dev.piko.shared.notice.PikoErrorMapper
 import dev.piko.shared.util.PikoLock
 import dev.piko.shared.util.withPikoLock
 import io.github.nihildigit.pikpak.FileStat
+import io.github.nihildigit.pikpak.FollowedShareListPage
 import io.github.nihildigit.pikpak.ResolvedFile
 import io.github.nihildigit.pikpak.ShareFollowResult
 import io.github.nihildigit.pikpak.ShareFolderPage
@@ -239,6 +240,12 @@ interface ShareTreeDataSource {
     ): Result<ShareUpdateListPage> =
         Result.failure(UnsupportedOperationException("shareUpdatesForShare not implemented"))
 
+    suspend fun followedShares(
+        pageToken: String = "",
+        pageSize: Int = 50,
+    ): Result<FollowedShareListPage> =
+        Result.failure(UnsupportedOperationException("followedShares not implemented"))
+
     suspend fun shareNewTag(shareId: String): Result<ShareNewTag> =
         Result.failure(UnsupportedOperationException("shareNewTag not implemented"))
 }
@@ -285,6 +292,12 @@ fun PikoDriveRepository.asShareTreeDataSource(): ShareTreeDataSource = object : 
         pageSize: Int,
     ): Result<ShareUpdateListPage> =
         this@asShareTreeDataSource.shareUpdatesForShare(shareId, pageToken, pageSize)
+
+    override suspend fun followedShares(
+        pageToken: String,
+        pageSize: Int,
+    ): Result<FollowedShareListPage> =
+        this@asShareTreeDataSource.followedShares(pageToken, pageSize)
 
     override suspend fun shareNewTag(shareId: String): Result<ShareNewTag> =
         this@asShareTreeDataSource.shareNewTag(shareId)
