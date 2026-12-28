@@ -50,7 +50,10 @@ object VaultShareIncrementalSync {
     private const val MAX_FOLLOWED_SHARES_PAGES = 10
     private const val FOLLOWED_SHARES_PAGE_SIZE = 50
     private const val DEFAULT_FEED_PAGE_TIMEOUT_MS = 35_000L
+    private const val DEFAULT_FEED_TOTAL_TIMEOUT_MS = 60_000L
+    private const val GLOBAL_FALLBACK_TIMEOUT_MS = 15_000L
     private const val PROBE_FEED_TIMEOUT_MS = 10_000L
+    private const val MAX_REMOTE_LISTING_CACHE_ENTRIES = 512
     private const val DEAD_FORMAT_ABORT_THRESHOLD = 18
     private const val FIRST_RUN_TIME_SAFETY_MARGIN_MS = 24L * 60L * 60L * 1000L
     private const val MTIME_FALLBACK_SAFETY_MARGIN_MS = 5L * 60L * 1000L
@@ -368,7 +371,7 @@ object VaultShareIncrementalSync {
                 null
             }
             val savedShareUpdateTime = if (!hasSubfolderScopeEarly) {
-                ledger.getShareSyncUpdateTime(cleanShareId, targetFolderId)
+                ledger.getShareSyncUpdateTime(cleanShareId, targetFolderId, expectedAccount = account)
             } else {
                 null
             }
@@ -402,7 +405,7 @@ object VaultShareIncrementalSync {
             }
 
             val cleanPassCode = passCode.trim().ifBlank {
-                ledger.getSharePassCode(cleanShareId).orEmpty().ifBlank {
+                ledger.getSharePassCode(cleanShareId, expectedAccount = account).orEmpty().ifBlank {
                     extractPassCodeFromUrl(sourceUrl).orEmpty()
                 }
             }
@@ -410,7 +413,7 @@ object VaultShareIncrementalSync {
             // 1. Probe share root (throws ShareUnavailableException(needsPassCode=true) if passcode needed).
             val info = dataSource.shareInfo(cleanShareId, cleanPassCode).getOrThrow()
             if (cleanPassCode.isNotBlank()) {
-                ledger.saveSharePassCode(cleanShareId, cleanPassCode)
+                ledger.saveSharePassCode(cleanShareId, cleanPassCode, expectedAccount = account)
             }
             val passCodeToken = info.passCodeToken
             val shareTitle = info.title.ifBlank {
@@ -457,11 +460,27 @@ object VaultShareIncrementalSync {
                 chosen?.let { VirtualVaultLocation.of(it.nodeId) } ?: targetFolderId
             }
 
+            val groupSubtreeFolderIds: Set<String>? = if (existingGroupRootId != targetFolderId) {
+                val sub = HashSet<String>()
+                val q = ArrayDeque<String>()
+                q.addLast(existingGroupRootId)
+                sub.add(existingGroupRootId)
+                while (q.isNotEmpty()) {
+                    val cur = q.removeFirst()
+                    childFolderByParentAndName[cur]?.values?.forEach { childVId ->
+                        if (sub.add(childVId)) q.addLast(childVId)
+                    }
+                }
+                sub
+            } else {
+                null
+            }
+
             /**
              * Resolves a remote relative path against the local vault tree under [targetFolderId].
-             * Checks [existingGroupRootId] first, then [targetFolderId], single-root flattened layouts,
-             * and reorganized subtrees so updates land in existing folders and avoid duplicate
-             * folder creation or unnecessary recursive subfolder crawls.
+             * When a dedicated group folder ([existingGroupRootId]) exists for this share, strictly
+             * restricts matching to its own subtree so updates can never cross-contaminate sibling
+             * source groups that happen to share subfolder names!
              */
             fun resolveExistingLocalDest(relativePath: List<String>): String? {
                 if (relativePath.isEmpty()) return existingGroupRootId
@@ -472,12 +491,25 @@ object VaultShareIncrementalSync {
                     }
                     return cur
                 }
-                if (existingGroupRootId != targetFolderId) {
+                if (groupSubtreeFolderIds != null) {
                     walkFrom(existingGroupRootId, 0)?.let { return it }
                     if (relativePath.size >= 2) {
                         walkFrom(existingGroupRootId, 1)?.let { return it }
                     }
+                    val leafName = relativePath.last()
+                    val candidates = folderIdsByName[leafName]?.filter { it in groupSubtreeFolderIds }.orEmpty()
+                    if (relativePath.size >= 2) {
+                        val parentName = relativePath[relativePath.size - 2]
+                        val parentMatched = candidates.filter { candId ->
+                            val pId = parentByVirtualId[candId]
+                            pId != null && folderNameByVirtualId[pId] == parentName
+                        }
+                        if (parentMatched.size == 1) return parentMatched[0]
+                    }
+                    if (candidates.size == 1) return candidates[0]
+                    return null
                 }
+
                 walkFrom(targetFolderId, 0)?.let { return it }
                 if (relativePath.size >= 2) {
                     walkFrom(targetFolderId, 1)?.let { return it }
@@ -514,10 +546,10 @@ object VaultShareIncrementalSync {
                 singleRootFolder.name == targetFolderName &&
                 singleRootFolder.name !in existingTopNames
 
-            // Concurrency-safe memoized remote listing cache with in-flight deduplication so parallel
-            // path resolution workers never fetch the same remote folder twice.
+            // Bounded concurrency-safe memoized remote listing cache with in-flight deduplication so
+            // parallel path resolution workers never fetch the same folder twice while bounding heap.
             val remoteListingCacheMutex = Mutex()
-            val remoteListingCache = HashMap<String, CompletableDeferred<List<FileStat>>>()
+            val remoteListingCache = LinkedHashMap<String, CompletableDeferred<List<FileStat>>>()
             remoteListingCache[""] = CompletableDeferred(rootEntries)
 
             suspend fun listRemoteFolderAllPages(remoteFolderId: String): List<FileStat> {
@@ -526,6 +558,10 @@ object VaultShareIncrementalSync {
                     if (existing != null) {
                         existing to false
                     } else {
+                        if (remoteListingCache.size >= MAX_REMOTE_LISTING_CACHE_ENTRIES) {
+                            val victim = remoteListingCache.entries.firstOrNull { (k, v) -> k.isNotEmpty() && v.isCompleted }?.key
+                            if (victim != null) remoteListingCache.remove(victim)
+                        }
                         val created = CompletableDeferred<List<FileStat>>()
                         remoteListingCache[remoteFolderId] = created
                         created to true
@@ -610,7 +646,7 @@ object VaultShareIncrementalSync {
                 }
             } else if (mode == SyncMode.FAST_UPDATES) {
                 onProgress(SyncProgress(0, 0, 0, 0, 0, shareTitle, phaseLabel = "fast_probe"))
-                val lastCursor = ledger.getShareSyncCursor(cleanShareId, targetFolderId)
+                val lastCursor = ledger.getShareSyncCursor(cleanShareId, targetFolderId, expectedAccount = account)
                 // On first run (no cursor yet), stop scanning historical review records older than
                 // (latest local saved file timestamp - 24h) so we don't chase years-old history.
                 val firstRunCutoffMs = if (lastCursor == null) {
@@ -631,12 +667,24 @@ object VaultShareIncrementalSync {
                 var feedCallSucceeded = false
                 var usedGlobalFallback = false
                 var feedError: String? = null
+                val feedBudgetMark = TimeSource.Monotonic.markNow()
+                val feedTotalBudgetMs = if (feedPageTimeoutMs > 0L) {
+                    maxOf(feedPageTimeoutMs, DEFAULT_FEED_TOTAL_TIMEOUT_MS)
+                } else {
+                    0L
+                }
                 while (pageIdx < MAX_UPDATE_PAGES && !reachedWatermark) {
                     currentCoroutineContext().ensureActive()
                     val pageRes = if (feedPageTimeoutMs > 0L) {
-                        withTimeoutOrNull(feedPageTimeoutMs) {
-                            dataSource.shareUpdatesForShare(cleanShareId, pageToken = pageToken, pageSize = UPDATE_PAGE_SIZE)
-                        } ?: Result.failure(RuntimeException("Feed page timed out after ${feedPageTimeoutMs}ms"))
+                        val remainingTotalMs = feedTotalBudgetMs - feedBudgetMark.elapsedNow().inWholeMilliseconds
+                        if (remainingTotalMs <= 0L) {
+                            Result.failure(RuntimeException("Feed total budget exceeded (${feedTotalBudgetMs}ms)"))
+                        } else {
+                            val pageCapMs = minOf(feedPageTimeoutMs, remainingTotalMs)
+                            withTimeoutOrNull(pageCapMs) {
+                                dataSource.shareUpdatesForShare(cleanShareId, pageToken = pageToken, pageSize = UPDATE_PAGE_SIZE)
+                            } ?: Result.failure(RuntimeException("Feed page timed out after ${pageCapMs}ms"))
+                        }
                     } else {
                         dataSource.shareUpdatesForShare(cleanShareId, pageToken = pageToken, pageSize = UPDATE_PAGE_SIZE)
                     }
@@ -645,7 +693,10 @@ object VaultShareIncrementalSync {
                         break
                     }
                     feedCallSucceeded = true
-                    if (page.records.isEmpty()) break
+                    if (page.records.isEmpty()) {
+                        pageToken = ""
+                        break
+                    }
                     // PikPak's `/review/all` commonly returns records in ASCENDING (oldest-first) autoId
                     // order, NOT descending! Only break early when a page is genuinely descending; for
                     // ascending/unsorted pages, filter with `continue` so trailing new updates aren't missed!
@@ -681,19 +732,30 @@ object VaultShareIncrementalSync {
                     if (pageToken.isEmpty()) break
                 }
 
+                // True ONLY when per-share `/review/all` completed without error and without hitting
+                // MAX_UPDATE_PAGES truncation while more pages remained.
+                val perSharePaginationComplete = feedCallSucceeded &&
+                    feedError == null &&
+                    (reachedWatermark || pageToken.isEmpty())
+
                 // Fallback to PikPak's fast global recent updates feed (`/share_updates/v1/review`)
                 // whenever per-share `/review/all` times out or fails on slow shares.
-                val perShareFeedFailed = !feedCallSucceeded
-                if (perShareFeedFailed) {
+                val perShareFeedFailed = !feedCallSucceeded || feedError != null
+                var globalFallbackComplete = false
+                if (!feedCallSucceeded) {
                     var globalToken = ""
                     var globalPageIdx = 0
                     while (globalPageIdx < MAX_GLOBAL_FALLBACK_PAGES) {
                         currentCoroutineContext().ensureActive()
-                        val gPage = dataSource.shareUpdates(pageToken = globalToken, pageSize = UPDATE_PAGE_SIZE).getOrNull()
-                            ?: break
+                        val gPage = withTimeoutOrNull(GLOBAL_FALLBACK_TIMEOUT_MS) {
+                            dataSource.shareUpdates(pageToken = globalToken, pageSize = UPDATE_PAGE_SIZE).getOrNull()
+                        } ?: break
                         usedGlobalFallback = true
                         feedCallSucceeded = true
-                        if (gPage.records.isEmpty()) break
+                        if (gPage.records.isEmpty()) {
+                            globalFallbackComplete = true
+                            break
+                        }
                         for (rec in gPage.records) {
                             if (rec.shareId != cleanShareId) continue
                             if (rec.autoId > highestUpdateAutoId) highestUpdateAutoId = rec.autoId
@@ -702,13 +764,17 @@ object VaultShareIncrementalSync {
                         }
                         globalToken = gPage.nextPageToken
                         globalPageIdx++
-                        if (globalToken.isEmpty()) break
+                        if (globalToken.isEmpty()) {
+                            globalFallbackComplete = true
+                            break
+                        }
                     }
                 }
+                val paginationComplete = perSharePaginationComplete || (usedGlobalFallback && globalFallbackComplete)
 
                 serverUpdatesChecked = collectedRecords.size
                 val previouslySeenNewIds = if (lastCursor != null) {
-                    ledger.getShareSeenNewIds(cleanShareId, targetFolderId)
+                    ledger.getShareSeenNewIds(cleanShareId, targetFolderId, expectedAccount = account)
                 } else {
                     emptySet()
                 }
@@ -1049,7 +1115,12 @@ object VaultShareIncrementalSync {
                             }
                         }
                         queue.addAll(upgraded)
-                        usedMtimeFallback = replacedRoot
+                        if (!replacedRoot && visitedRemoteFolders.add(mtimeRootRemoteId)) {
+                            queue.addLast(mtimeRootTask)
+                            usedMtimeFallback = true
+                        } else {
+                            usedMtimeFallback = replacedRoot
+                        }
                     } else if (visitedRemoteFolders.add(mtimeRootRemoteId)) {
                         queue.addLast(mtimeRootTask)
                         usedMtimeFallback = true
@@ -1066,11 +1137,12 @@ object VaultShareIncrementalSync {
                         "skippedOldMod=$skippedOldByFolderMod, matchedLocal=$matchedLocalFolderCount/$resolvedPathCount, " +
                         "uniquePaths=${uniquePathVariants.size}, resolvedPaths=$resolvedPathCount (partialLeaf=$partialLeafFallbackCount, abortedDead=$abortedDeadFormat), " +
                         "unresolvedPaths=$unresolvedPathCount, newIds=${info.newIds.size}, seededFolders=${queue.size}, " +
-                        "mtimeFallback=$usedMtimeFallback, cursor=$lastCursor, maxAutoId=$highestUpdateAutoId, feedErr=$feedError",
+                        "mtimeFallback=$usedMtimeFallback, pageComplete=$paginationComplete, cursor=$lastCursor, maxAutoId=$highestUpdateAutoId, feedErr=$feedError",
                 )
 
-                // Only advance cursor if we genuinely synced (either caught up with 0 new records, pruned
-                // old unchanged historical folders on first run, or resolved >=1 folder!).
+                // Strict completeness guard: NEVER advance cursor or shareUpdateTime if any update
+                // record failed path resolution or pagination was truncated/errored!
+                val allPathsResolved = unresolvedPathCount == 0 && !abortedDeadFormat
                 val remoteUpdateMs = remoteShareUpdateTime?.let(::parseTimestampMillis)
                 val shareOlderThanLocalSave = collectedRecords.isEmpty() &&
                     !hasUnseenNewIds &&
@@ -1080,14 +1152,16 @@ object VaultShareIncrementalSync {
                 if (shareOlderThanLocalSave) {
                     serverUpdatesAvailable = true
                 }
-                allowSaveCursor = highestUpdateAutoId > 0L &&
+                allowSaveCursor = paginationComplete &&
+                    allPathsResolved &&
+                    highestUpdateAutoId > 0L &&
                     (queue.isNotEmpty() || skippedOldByFolderMod > 0 || (collectedRecords.isEmpty() && (lastCursor != null || skippedOldByTime > 0)))
-                allowSaveUpdateTime = remoteShareUpdateTime != null && (
+                allowSaveUpdateTime = allPathsResolved && remoteShareUpdateTime != null && (
                     allowSaveCursor ||
                         usedMtimeFallback ||
                         skippedOldByFolderMod > 0 ||
                         shareOlderThanLocalSave ||
-                        (feedCallSucceeded && collectedRecords.isEmpty() && !hasUnseenNewIds && (lastCursor != null || skippedOldByTime > 0))
+                        (feedCallSucceeded && paginationComplete && collectedRecords.isEmpty() && !hasUnseenNewIds && (lastCursor != null || skippedOldByTime > 0))
                     )
 
                 if (collectedRecords.isNotEmpty() && queue.isEmpty() && skippedOldByFolderMod == 0) {
@@ -1373,13 +1447,13 @@ object VaultShareIncrementalSync {
             }
 
             if (allowSaveCursor && highestUpdateAutoId > 0L && !hasSubfolderScope) {
-                ledger.saveShareSyncCursor(cleanShareId, targetFolderId, highestUpdateAutoId)
+                ledger.saveShareSyncCursor(cleanShareId, targetFolderId, highestUpdateAutoId, expectedAccount = account)
             }
             if (!hasSubfolderScope && remoteShareUpdateTime != null && (allowSaveUpdateTime || usedMode == SyncMode.FULL_SCAN)) {
-                ledger.saveShareSyncUpdateTime(cleanShareId, targetFolderId, remoteShareUpdateTime)
+                ledger.saveShareSyncUpdateTime(cleanShareId, targetFolderId, remoteShareUpdateTime, expectedAccount = account)
             }
-            if (!hasSubfolderScope && (allowSaveCursor || allowSaveUpdateTime || foldersScanned > 0)) {
-                ledger.saveShareSeenNewIds(cleanShareId, targetFolderId, info.newIds)
+            if (!hasSubfolderScope && (allowSaveCursor || allowSaveUpdateTime || usedMode == SyncMode.FULL_SCAN)) {
+                ledger.saveShareSeenNewIds(cleanShareId, targetFolderId, info.newIds, expectedAccount = account)
             }
 
             reportProgress(shareTitle)

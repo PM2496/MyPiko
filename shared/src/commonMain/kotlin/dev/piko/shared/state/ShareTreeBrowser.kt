@@ -1023,7 +1023,10 @@ class ShareTreeBrowser(
                                         withPikoLock(progressLock) { filesCollected += collectedInPage }
                                         collectedInPage = 0
                                         publishProgress(task.name)
-                                        batchChannel.send(spill)
+                                        val chunkLimit = currentBatchLimit()
+                                        for (chunk in spill.chunked(chunkLimit)) {
+                                            batchChannel.send(chunk)
+                                        }
                                     }
                                 }
                             }

@@ -254,25 +254,35 @@ internal fun GroupVaultBySourceDialog(
                     executing = true
                     errorMessage = null
                     scope.launch {
-                        VaultSourceOrganizer.executeGroupBySource(targetLedger, targetAccount, targetPlan)
-                            .onSuccess { outcome ->
-                                if (outcome.touchedFolders.isNotEmpty()) {
-                                    driveRepo.applyChange(DriveChange.ContentsChanged(outcome.touchedFolders))
+                        val committedTouched = LinkedHashSet<String>()
+                        try {
+                            VaultSourceOrganizer.executeGroupBySource(
+                                ledger = targetLedger,
+                                account = targetAccount,
+                                plan = targetPlan,
+                                onBatchTouched = { committedTouched += it },
+                            )
+                                .onSuccess { outcome ->
+                                    committedTouched += outcome.touchedFolders
+                                    onFinished(
+                                        tr(
+                                            "已按 ${outcome.groupCount} 个来源链接完成分组（移动 ${outcome.foldersMoved} 个目录、${outcome.filesMoved} 个文件）",
+                                            "Grouped into ${outcome.groupCount} source folders (${outcome.foldersMoved} folders, ${outcome.filesMoved} files moved)",
+                                            "${outcome.groupCount} 件のリンク別に整理しました",
+                                            "${outcome.groupCount}개 출처 폴더로 정리 완료",
+                                            "已按 ${outcome.groupCount} 個來源連結完成分組",
+                                        ),
+                                    )
                                 }
-                                onFinished(
-                                    tr(
-                                        "已按 ${outcome.groupCount} 个来源链接完成分组（移动 ${outcome.foldersMoved} 个目录、${outcome.filesMoved} 个文件）",
-                                        "Grouped into ${outcome.groupCount} source folders (${outcome.foldersMoved} folders, ${outcome.filesMoved} files moved)",
-                                        "${outcome.groupCount} 件のリンク別に整理しました",
-                                        "${outcome.groupCount}개 출처 폴더로 정리 완료",
-                                        "已按 ${outcome.groupCount} 個來源連結完成分組",
-                                    ),
-                                )
+                                .onFailure { err ->
+                                    executing = false
+                                    errorMessage = err.message ?: err::class.simpleName
+                                }
+                        } finally {
+                            if (committedTouched.isNotEmpty()) {
+                                driveRepo.applyChange(DriveChange.ContentsChanged(committedTouched))
                             }
-                            .onFailure { err ->
-                                executing = false
-                                errorMessage = err.message ?: err::class.simpleName
-                            }
+                        }
                     }
                 },
             )

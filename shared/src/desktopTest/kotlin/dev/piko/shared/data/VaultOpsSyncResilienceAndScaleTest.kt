@@ -1964,4 +1964,327 @@ class VaultOpsSyncResilienceAndScaleTest {
             workB.deleteRecursively()
         }
     }
+
+    @Test
+    fun codexReviewRegressionSuiteCoversOrganizerSafetyConvergenceCursorCausalityAndIsolation() = smoke { scope ->
+        val workA = Files.createTempDirectory("piko-codex-reg-a").toFile()
+        val workB = Files.createTempDirectory("piko-codex-reg-b").toFile()
+        try {
+            val server = FakePikPakServer()
+            val anchor = server.addFolder("PackRoot")
+            val acct = "codex-reg@piko.dev"
+            val http = server.httpClient()
+            val providerA = server.provider(makeClient(http, acct))
+            val providerB = server.provider(makeClient(http, acct))
+            val repoA = PikoDriveRepository(providerA, MemoryPreferences(), durableDatabaseFactory = DesktopPikoTreeDatabaseFactory(workA))
+            val repoB = PikoDriveRepository(providerB, MemoryPreferences(), durableDatabaseFactory = DesktopPikoTreeDatabaseFactory(workB))
+            val ledgerA = requireNotNull(repoA.vaultLedger)
+            val ledgerB = requireNotNull(repoB.vaultLedger)
+
+            try {
+                // --- P0-01: Canonical group folder mixed with foreign source must NOT delete itself or lose own files ---
+                val shareA = "ShareOwnAAA01"
+                val shareB = "ShareForBBB02"
+                val urlA = "https://mypikpak.com/s/$shareA"
+                val urlB = "https://mypikpak.com/s/$shareB"
+                val groupAName = VaultSourceOrganizer.normalizeSourceLink(urlA).baseName
+                val groupBName = VaultSourceOrganizer.normalizeSourceLink(urlB).baseName
+                ledgerA.applyLocalOps(
+                    acct,
+                    listOf(
+                        VaultOp.UpsertFolder("grpA", anchor.id, groupAName, 10L),
+                        VaultOp.UpsertFolder("subA", "vdir:grpA", "OwnSub", 11L),
+                        VaultOp.UpsertFile("fA1", "vdir:grpA", "own_root.mp4", 100L, "GCID_A1", urlA, createdAt = 12L),
+                        VaultOp.UpsertFile("fA2", "vdir:subA", "own_sub.mp4", 200L, "GCID_A2", urlA, createdAt = 13L),
+                        VaultOp.UpsertFile("fB1", "vdir:grpA", "foreign.mp4", 300L, "GCID_B1", urlB, createdAt = 14L),
+                    ),
+                    nowMs = 15L,
+                ).getOrThrow()
+
+                val planP01 = VaultSourceOrganizer.planGroupBySource(ledgerA, anchor.id)
+                assertTrue(planP01.canExecute)
+                assertFalse("grpA" in planP01.mixedShellIdsToPrune, "Canonical target group folder must NEVER be scheduled for deletion")
+                VaultSourceOrganizer.executeGroupBySource(ledgerA, acct, planP01, nowMs = 20L).getOrThrow()
+
+                val snapAfterP01 = ledgerA.activeNodesSnapshot()
+                assertTrue("grpA" in snapAfterP01, "Canonical group folder grpA must survive")
+                assertEquals("vdir:grpA", snapAfterP01["fA1"]?.parentFolderId, "Own file must remain in grpA")
+                assertEquals("vdir:subA", snapAfterP01["fA2"]?.parentFolderId, "Own subfolder file must remain intact")
+                assertTrue("fB1" in snapAfterP01, "Foreign file must be moved, not deleted")
+                val groupBFolder = snapAfterP01.values.firstOrNull { it.isFolder && it.parentFolderId == anchor.id && it.name == groupBName }
+                assertNotNull(groupBFolder, "Foreign group folder should be created")
+                assertEquals("vdir:${groupBFolder.nodeId}", snapAfterP01["fB1"]?.parentFolderId)
+                // Re-running must be strictly idempotent!
+                assertFalse(VaultSourceOrganizer.planGroupBySource(ledgerA, anchor.id).canExecute)
+
+                // --- P0-02: Stale plan rejected when ledger changes after preview, and atomic empty-check spares non-empty folders ---
+                ledgerA.applyLocalOps(
+                    acct,
+                    listOf(
+                        VaultOp.UpsertFolder("mixStale", anchor.id, "MixStale", 30L),
+                        VaultOp.UpsertFile("m1", "vdir:mixStale", "a.mp4", 10L, "GCID_M1", urlA, createdAt = 31L),
+                        VaultOp.UpsertFile("m2", "vdir:mixStale", "b.mp4", 10L, "GCID_M2", urlB, createdAt = 32L),
+                    ),
+                    nowMs = 33L,
+                ).getOrThrow()
+                val stalePlan = VaultSourceOrganizer.planGroupBySource(ledgerA, anchor.id)
+                // Simulate concurrent background sync adding a new file before confirm!
+                ledgerA.applyLocalOps(
+                    acct,
+                    listOf(VaultOp.UpsertFile("mLate", "vdir:mixStale", "late.mp4", 10L, "GCID_LATE", urlA, createdAt = 34L)),
+                    nowMs = 35L,
+                ).getOrThrow()
+                val staleRes = VaultSourceOrganizer.executeGroupBySource(ledgerA, acct, stalePlan, nowMs = 36L)
+                assertTrue(staleRes.isFailure, "Stale plan must be rejected when ledger revision advanced")
+
+                // Atomic deleteVirtualFoldersIfStrictlyEmpty must spare non-empty folder and prune empty one!
+                ledgerA.applyLocalOps(
+                    acct,
+                    listOf(VaultOp.UpsertFolder("emptyKill", anchor.id, "EmptyKill", 37L)),
+                    nowMs = 38L,
+                ).getOrThrow()
+                ledgerA.deleteVirtualFoldersIfStrictlyEmpty(acct, listOf("mixStale", "emptyKill"), nowMs = 39L).getOrThrow()
+                assertEquals(AccountVaultLedger.VirtualFolderPresence.EXISTS, ledgerA.virtualFolderPresence("vdir:mixStale"))
+                assertEquals(AccountVaultLedger.VirtualFolderPresence.MISSING, ledgerA.virtualFolderPresence("vdir:emptyKill"))
+
+                // --- P1-01 & P1-02: Snapshot merge preserves newer restore over older delete, and LWW blocks stale older op ---
+                ledgerB.applyLocalOps(acct, emptyList(), nowMs = 1L).getOrThrow()
+                val deletedAt100 = VaultCheckpointNode(
+                    nodeId = "nRes",
+                    isFolder = false,
+                    parentFolderId = anchor.id,
+                    name = "revived.mp4",
+                    size = 500L,
+                    gcid = "GCID_REV",
+                    createdAt = 10L,
+                    updatedAt = 50L,
+                    updatedClock = 50L,
+                    updatedActor = "actorA",
+                    deletedAt = 100L,
+                    deletedClock = 100L,
+                    deletedActor = "actorA",
+                )
+                val restoredAt200 = deletedAt100.copy(
+                    name = "revived_v2.mp4",
+                    updatedAt = 200L,
+                    updatedClock = 200L,
+                    updatedActor = "actorB",
+                    deletedAt = null,
+                    deletedClock = null,
+                    deletedActor = null,
+                )
+                val snapA = VaultCheckpointSnapshot(
+                    logicalClock = 100L,
+                    actorId = "actorA",
+                    createdAt = 100L,
+                    coveredBatchIds = listOf("batchA-1"),
+                    leafBatchIds = listOf("batchA-1"),
+                    nodes = listOf(deletedAt100),
+                    digest = AccountVaultLedger.computeSnapshotDigest(100L, "actorA", listOf("batchA-1"), listOf("batchA-1"), listOf(deletedAt100)),
+                )
+                val snapB = VaultCheckpointSnapshot(
+                    logicalClock = 200L,
+                    actorId = "actorB",
+                    createdAt = 200L,
+                    coveredBatchIds = listOf("batchB-1"),
+                    leafBatchIds = listOf("batchB-1"),
+                    nodes = listOf(restoredAt200),
+                    digest = AccountVaultLedger.computeSnapshotDigest(200L, "actorB", listOf("batchB-1"), listOf("batchB-1"), listOf(restoredAt200)),
+                )
+                ledgerB.applyCheckpointSnapshot(acct, snapA, remoteFileName = "snapA.json").getOrThrow()
+                ledgerB.applyCheckpointSnapshot(acct, snapB, remoteFileName = "snapB.json").getOrThrow()
+                val mergedNode = ledgerB.activeNodesSnapshot()["nRes"]
+                assertNotNull(mergedNode, "Newer restore at clock 200 must NOT be re-deleted by older clock 100 tombstone")
+                assertEquals("revived_v2.mp4", mergedNode.name)
+
+                // Out-of-order older Rename (clock 150) arriving after clock 200 snapshot must NOT overwrite newer name!
+                val staleRenameOps = listOf<VaultOp>(VaultOp.RenameNode("nRes", "stale_name_150.mp4", updatedAt = 150L))
+                val staleBatch = VaultOpBatch(
+                    batchId = "actorC-000001-deadbeef",
+                    actorId = "actorC",
+                    actorSeq = 1L,
+                    logicalClock = 150L,
+                    createdAt = 150L,
+                    parents = emptyList(),
+                    ops = staleRenameOps,
+                    digest = AccountVaultLedger.computeBatchDigest("actorC", 1L, 150L, emptyList(), staleRenameOps),
+                )
+                ledgerB.applyRemoteBatchesWithStats(acct, listOf("rf-stale" to staleBatch)).getOrThrow()
+                assertEquals("revived_v2.mp4", ledgerB.activeNodesSnapshot()["nRes"]?.name, "Stale clock 150 rename must not overwrite clock 200 state")
+
+                // --- P1-04: retireCoveredSyncedBatchesFromCurrentNodes returns false on digest mismatch ---
+                val bogusMeta = VaultCheckpointMeta(
+                    schema = 1,
+                    logicalClock = 200L,
+                    actorId = "actorB",
+                    createdAt = 200L,
+                    coveredBatchIds = listOf("batchB-1"),
+                    leafBatchIds = listOf("batchB-1"),
+                    digest = "0000000000000000000000000000000000000000",
+                )
+                assertFalse(ledgerB.retireCoveredSyncedBatchesFromCurrentNodes(acct, bogusMeta), "Mismatched digest must return false")
+
+                // --- P1-09 & P1-10: Partial unresolved feed paths must NOT advance cursor or shareUpdateTime ---
+                val partShareId = "PartialUnresShare55"
+                val pRoot = "VN5555555555dddddd00000001"
+                val pGood = "VN5555555555dddddd00000002"
+                val partialSource = object : dev.piko.shared.state.ShareTreeDataSource {
+                    override suspend fun followedShares(pageToken: String, pageSize: Int): Result<FollowedShareListPage> =
+                        Result.success(
+                            FollowedShareListPage(
+                                code = 0,
+                                followCount = 1,
+                                shares = listOf(FollowedShare(shareId = partShareId, shareName = "PartShare", shareUpdateTime = "2026-12-28T18:00:00Z")),
+                                nextPageToken = "",
+                            ),
+                        )
+
+                    override suspend fun shareInfo(shareId: String, passCode: String): Result<ShareInfo> =
+                        Result.success(
+                            ShareInfo(
+                                shareStatus = ShareStatus.OK,
+                                passCodeToken = "tok",
+                                title = "PartShare",
+                                fileNum = "1",
+                                files = listOf(FileStat(kind = FileKind.FOLDER, id = pRoot, parentId = "", name = "PartShare")),
+                                nextPageToken = "",
+                                isFollow = true,
+                            ),
+                        )
+
+                    override suspend fun shareFolderPage(shareId: String, passCodeToken: String, parentId: String, pageToken: String): Result<ShareFolderPage> =
+                        Result.success(
+                            ShareFolderPage(
+                                files = when (parentId) {
+                                    pRoot -> listOf(FileStat(kind = FileKind.FOLDER, id = pGood, parentId = pRoot, name = "GoodDir"))
+                                    pGood -> listOf(FileStat(kind = FileKind.FILE, id = "fP1", parentId = pGood, name = "good.mp4", size = "50", hash = "GCID_PART_1"))
+                                    else -> emptyList()
+                                },
+                                nextPageToken = "",
+                            ),
+                        )
+
+                    override suspend fun shareUpdatesForShare(shareId: String, pageToken: String, pageSize: Int): Result<ShareUpdateListPage> =
+                        Result.success(
+                            ShareUpdateListPage(
+                                code = 0,
+                                records = listOf(
+                                    ShareUpdateRecord(autoId = 501L, shareId = shareId, folderPath = "/$pRoot/$pGood", folderName = "GoodDir"),
+                                    ShareUpdateRecord(autoId = 502L, shareId = shareId, folderPath = "/NoSuchRoot/MissingDir", folderName = "MissingDir"),
+                                ),
+                                nextPageToken = "",
+                            ),
+                        )
+
+                    override suspend fun restoreFromShare(shareId: String, passCodeToken: String, fileIds: List<String>, toParentId: String, ancestorIds: List<String>): Result<Unit> =
+                        Result.success(Unit)
+
+                    override suspend fun createFolder(parentId: String, name: String): Result<String> = Result.success("stub-$name")
+                }
+                val partOut = VaultShareIncrementalSync.syncShareIntoFolder(
+                    ledger = ledgerA,
+                    account = acct,
+                    dataSource = partialSource,
+                    targetFolderId = anchor.id,
+                    targetFolderName = "PackRoot",
+                    shareId = partShareId,
+                    mode = VaultShareIncrementalSync.SyncMode.FAST_UPDATES,
+                    fallbackToFullScanIfNoFeed = false,
+                ).getOrThrow()
+                assertEquals(1, partOut.addedFiles)
+                assertEquals(1, partOut.fastPathUnresolvedCount)
+                assertEquals(null, ledgerA.getShareSyncCursor(partShareId, anchor.id, expectedAccount = acct), "Cursor must NOT advance when any path failed resolution")
+                assertEquals(null, ledgerA.getShareSyncUpdateTime(partShareId, anchor.id, expectedAccount = acct), "shareUpdateTime must NOT save when any path failed resolution")
+
+                // --- P1-11: ShareSyncCursorSync defers cloud push while local vault batches are unsynced ---
+                var pushedCursorPayload: String? = null
+                val fakeCursorRemote = object : dev.piko.shared.sync.RemoteSettingsStore {
+                    override suspend fun read(account: String): String? = pushedCursorPayload
+                    override suspend fun write(account: String, text: String, stamp: Long) {
+                        pushedCursorPayload = text
+                    }
+                }
+                val cursorSyncA = dev.piko.shared.sync.ShareSyncCursorSync(providerA, repoA, fakeCursorRemote, scope, MutableStateFlow(true))
+                ledgerA.saveShareSyncCursor("SH_DEFER", anchor.id, 777L, expectedAccount = acct)
+                assertTrue(ledgerA.hasUnsyncedBatches(acct), "ledgerA has unsynced local batches")
+                assertTrue(cursorSyncA.syncNow())
+                assertEquals(null, pushedCursorPayload, "Cursor push MUST be deferred while local vault outbox has unsynced batches")
+                // Mark all local batches synced -> cursor push now proceeds!
+                val unsyncedIds = ledgerA.listUnsyncedBatches(acct).map { it.batch.batchId to "rf-${it.batch.batchId}" }
+                ledgerA.markBatchesSynced(acct, unsyncedIds)
+                assertFalse(ledgerA.hasUnsyncedBatches(acct))
+                assertTrue(cursorSyncA.syncNow())
+                assertNotNull(pushedCursorPayload, "Cursor push should succeed once vault outbox is synced")
+
+                // --- P1-12: Existing group folder strictly isolates subfolder matching from sibling shares ---
+                val isoShareA = "IsoShareAAA11"
+                val isoShareB = "IsoShareBBB22"
+                val isoGrpA = VaultSourceOrganizer.normalizeSourceLink("https://mypikpak.com/s/$isoShareA").baseName
+                val isoGrpB = VaultSourceOrganizer.normalizeSourceLink("https://mypikpak.com/s/$isoShareB").baseName
+                ledgerA.applyLocalOps(
+                    acct,
+                    listOf(
+                        VaultOp.UpsertFolder("isoGA", anchor.id, isoGrpA, 60L),
+                        VaultOp.UpsertFolder("isoGB", anchor.id, isoGrpB, 61L),
+                        VaultOp.UpsertFolder("isoCommonInB", "vdir:isoGB", "CommonSub", 62L),
+                    ),
+                    nowMs = 63L,
+                ).getOrThrow()
+                val isoSource = object : dev.piko.shared.state.ShareTreeDataSource {
+                    override suspend fun shareInfo(shareId: String, passCode: String): Result<ShareInfo> =
+                        Result.success(
+                            ShareInfo(
+                                shareStatus = ShareStatus.OK,
+                                passCodeToken = "tok",
+                                title = "IsoA",
+                                fileNum = "1",
+                                files = listOf(FileStat(kind = FileKind.FOLDER, id = "rIsoCommon", parentId = "", name = "CommonSub")),
+                                nextPageToken = "",
+                                isFollow = true,
+                            ),
+                        )
+
+                    override suspend fun shareFolderPage(shareId: String, passCodeToken: String, parentId: String, pageToken: String): Result<ShareFolderPage> =
+                        Result.success(
+                            ShareFolderPage(
+                                files = if (parentId == "rIsoCommon") {
+                                    listOf(FileStat(kind = FileKind.FILE, id = "fIsoA", parentId = "rIsoCommon", name = "from_a.mp4", size = "99", hash = "GCID_ISO_A"))
+                                } else {
+                                    emptyList()
+                                },
+                                nextPageToken = "",
+                            ),
+                        )
+
+                    override suspend fun restoreFromShare(shareId: String, passCodeToken: String, fileIds: List<String>, toParentId: String, ancestorIds: List<String>): Result<Unit> =
+                        Result.success(Unit)
+
+                    override suspend fun createFolder(parentId: String, name: String): Result<String> = Result.success("stub-$name")
+                }
+                VaultShareIncrementalSync.syncShareIntoFolder(
+                    ledger = ledgerA,
+                    account = acct,
+                    dataSource = isoSource,
+                    targetFolderId = anchor.id,
+                    targetFolderName = "PackRoot",
+                    shareId = isoShareA,
+                    mode = VaultShareIncrementalSync.SyncMode.FULL_SCAN,
+                ).getOrThrow()
+                val isoSnap = ledgerA.activeNodesSnapshot()
+                val syncedFileA = isoSnap.values.firstOrNull { !it.isFolder && it.name == "from_a.mp4" }
+                assertNotNull(syncedFileA)
+                assertFalse(syncedFileA.parentFolderId == "vdir:isoCommonInB", "Share A must NEVER sync into Share B's sibling CommonSub!")
+                val syncedParentFolder = isoSnap[VirtualVaultLocation.nodeIdOf(syncedFileA.parentFolderId)!!]
+                assertEquals("vdir:isoGA", syncedParentFolder?.parentFolderId, "Share A's CommonSub must be created inside Share A's own group folder")
+            } finally {
+                repoA.durableStore?.close()
+                repoB.durableStore?.close()
+            }
+            // --- P2-06: Closed/unavailable DB returns UNKNOWN (NOT MISSING) ---
+            assertEquals(AccountVaultLedger.VirtualFolderPresence.UNKNOWN, ledgerA.virtualFolderPresence("vdir:grpA"))
+        } finally {
+            workA.deleteRecursively()
+            workB.deleteRecursively()
+        }
+    }
 }

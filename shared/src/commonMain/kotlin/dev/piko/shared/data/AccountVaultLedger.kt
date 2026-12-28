@@ -14,6 +14,7 @@ import io.github.nihildigit.pikpak.FileStat
 import io.github.nihildigit.pikpak.PikPakHash
 import io.github.nihildigit.pikpak.SearchHit
 import io.github.nihildigit.pikpak.TaskPhase
+import io.github.nihildigit.pikpak.shareIdFromUrl
 import kotlin.time.Clock
 import kotlin.time.Instant
 import kotlin.time.TimeSource
@@ -28,6 +29,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.Buffer
+import kotlinx.io.RawSource
 import kotlinx.io.buffered
 import kotlinx.io.files.Path
 import kotlinx.io.files.SystemFileSystem
@@ -539,17 +541,63 @@ class AccountVaultLedger(
         )
 
         // One-time migration from legacy monolithic vault_checkpoint(id=1, snapshot_json) into split tables.
+        // Streams the SQLite TEXT column in bounded chunks via `substr()` into `vault_checkpoint_staging`,
+        // verifies the recomputed digest, and only swaps atomically on full verification (O(1) heap!).
         val hasSplitMeta = db.scalarString("SELECT digest FROM vault_checkpoint_meta WHERE id = 1") != null
         if (!hasSplitMeta) {
-            val legacyJson = db.scalarString("SELECT snapshot_json FROM vault_checkpoint WHERE id = 1")
-                ?.takeIf { it.isNotBlank() }
-            if (legacyJson != null) {
-                val legacyBytes = legacyJson.encodeToByteArray()
-                db.execute("DELETE FROM vault_checkpoint_nodes")
-                val header = VaultSnapshotStreaming.parseSnapshotBytes(legacyBytes) { node ->
-                    upsertCheckpointNodeInTx(db, "vault_checkpoint_nodes", node)
+            val legacyCharLen = db.query("SELECT length(snapshot_json) FROM vault_checkpoint WHERE id = 1").use { c ->
+                if (c.next()) c.long(0) else null
+            } ?: 0L
+            if (legacyCharLen > 0L) {
+                db.execute("DELETE FROM vault_checkpoint_staging")
+                val sqliteTextSource = object : RawSource {
+                    private var nextCharPos = 1L // SQLite substr() is 1-indexed
+                    private var pendingBytes: ByteArray = ByteArray(0)
+                    private var pendingPos = 0
+
+                    override fun readAtMostTo(sink: Buffer, byteCount: Long): Long {
+                        if (byteCount <= 0L) return 0L
+                        while (pendingPos >= pendingBytes.size) {
+                            if (nextCharPos > legacyCharLen) return -1L
+                            val chunk = db.scalarString(
+                                "SELECT substr(snapshot_json, ?, ?) FROM vault_checkpoint WHERE id = 1",
+                                listOf(nextCharPos, 65_536L),
+                            )
+                            if (chunk.isNullOrEmpty()) return -1L
+                            nextCharPos += chunk.length.toLong()
+                            pendingBytes = chunk.encodeToByteArray()
+                            pendingPos = 0
+                        }
+                        val take = minOf(byteCount, (pendingBytes.size - pendingPos).toLong()).toInt()
+                        sink.write(pendingBytes, pendingPos, pendingPos + take)
+                        pendingPos += take
+                        return take.toLong()
+                    }
+
+                    override fun close() = Unit
                 }
-                if (header != null) {
+                val header = sqliteTextSource.buffered().use { src ->
+                    VaultSnapshotStreaming.parseSnapshotSource(src) { node ->
+                        upsertCheckpointNodeInTx(db, "vault_checkpoint_staging", node)
+                    }
+                }
+                val verified = if (header != null) {
+                    val actualDigest = computeCheckpointDigestFromTableInTx(
+                        db = db,
+                        tableName = "vault_checkpoint_staging",
+                        logicalClock = header.logicalClock,
+                        actorId = header.actorId,
+                        coveredBatchIds = header.coveredBatchIds,
+                        leafBatchIds = header.leafBatchIds,
+                    )
+                    actualDigest.equals(header.digest, ignoreCase = true)
+                } else {
+                    false
+                }
+                if (header != null && verified) {
+                    db.execute("DELETE FROM vault_checkpoint_nodes")
+                    db.execute("INSERT INTO vault_checkpoint_nodes SELECT * FROM vault_checkpoint_staging")
+                    db.execute("DELETE FROM vault_checkpoint_staging")
                     writeCheckpointMetaInTx(
                         db = db,
                         meta = VaultCheckpointMeta(
@@ -564,6 +612,9 @@ class AccountVaultLedger(
                     )
                     db.execute("DELETE FROM vault_checkpoint")
                     PikoLog.i(LEDGER_TAG, "Migrated legacy vault checkpoint into split SQLite tables (nodes=${header.nodeCount})")
+                } else {
+                    db.execute("DELETE FROM vault_checkpoint_staging")
+                    PikoLog.w(LEDGER_TAG, "Legacy vault checkpoint migration skipped: parse or digest verification failed; preserving original row")
                 }
             }
         }
@@ -579,16 +630,34 @@ class AccountVaultLedger(
         }
     }
 
-    fun hasVirtualFolder(folderId: String): Boolean {
-        val nodeId = VirtualVaultLocation.nodeIdOf(folderId) ?: return false
-        val db = activeDbOrNull() ?: return false
+    enum class VirtualFolderPresence {
+        EXISTS,
+        MISSING,
+        UNKNOWN,
+    }
+
+    /**
+     * Distinguishes a confirmed missing/deleted virtual folder ([VirtualFolderPresence.MISSING]) from
+     * transient database unavailability ([VirtualFolderPresence.UNKNOWN]) so callers never falsely
+     * treat a switching/initializing ledger as "folder gone".
+     */
+    fun virtualFolderPresence(folderId: String): VirtualFolderPresence {
+        val nodeId = VirtualVaultLocation.nodeIdOf(folderId) ?: return VirtualFolderPresence.MISSING
+        val db = activeDbOrNull() ?: return VirtualFolderPresence.UNKNOWN
         return runCatching {
             db.readTransaction {
-                val info = loadParentAndKindInDb(db, nodeId) ?: return@readTransaction false
-                info.isFolder && info.isActive && isParentChainReachableInDb(db, info.parentFolderId, initialVisited = nodeId)
+                val info = loadParentAndKindInDb(db, nodeId) ?: return@readTransaction VirtualFolderPresence.MISSING
+                if (info.isFolder && info.isActive && isParentChainReachableInDb(db, info.parentFolderId, initialVisited = nodeId)) {
+                    VirtualFolderPresence.EXISTS
+                } else {
+                    VirtualFolderPresence.MISSING
+                }
             }
-        }.getOrDefault(false)
+        }.getOrDefault(VirtualFolderPresence.UNKNOWN)
     }
+
+    fun hasVirtualFolder(folderId: String): Boolean =
+        virtualFolderPresence(folderId) == VirtualFolderPresence.EXISTS
 
     fun hasEntry(entryId: String): Boolean {
         val db = activeDbOrNull() ?: return false
@@ -1178,19 +1247,23 @@ class AccountVaultLedger(
         val cleanId = shareId.trim()
         if (cleanId.isEmpty() || scopeFolderIds.isEmpty()) return
         val db = activeDbOrNull() ?: return
+        val escapedLike = "%${escapeSqlLike(cleanId)}%"
         runCatching {
             db.readTransaction {
                 db.query(
                     """
-                    SELECT parent_ref, gcid, size
+                    SELECT parent_ref, gcid, size, source
                     FROM vault_nodes
-                    WHERE deleted_at IS NULL AND kind = 'FILE' AND restored_file_id IS NULL AND source LIKE ?
+                    WHERE deleted_at IS NULL AND kind = 'FILE' AND restored_file_id IS NULL AND source LIKE ? ESCAPE '\'
                     """.trimIndent(),
-                    listOf("%$cleanId%"),
+                    listOf(escapedLike),
                 ).use { cursor ->
                     while (cursor.next()) {
                         val pRef = cursor.string(0) ?: continue
                         if (fromParentRef(pRef) !in scopeFolderIds) continue
+                        val rawSource = cursor.string(3).orEmpty()
+                        val parsedShareId = shareIdFromUrl(rawSource)
+                        if (parsedShareId != null && parsedShareId != cleanId) continue
                         val gcid = cursor.string(1).orEmpty().trim().uppercase()
                         if (gcid.isEmpty()) continue
                         val size = cursor.long(2) ?: 0L
@@ -1290,11 +1363,14 @@ class AccountVaultLedger(
         }.getOrDefault(emptyList())
     }
 
+    private fun dbForAccount(expectedAccount: String?): PikoTreeDatabase? =
+        if (expectedAccount != null) store.databaseFor(expectedAccount) else activeDbOrNull()
+
     /** Reads a locally remembered share passcode for [shareId], or null if none saved. */
-    fun getSharePassCode(shareId: String): String? {
+    fun getSharePassCode(shareId: String, expectedAccount: String? = null): String? {
         val cleanId = shareId.trim()
         if (cleanId.isEmpty()) return null
-        val db = activeDbOrNull() ?: return null
+        val db = dbForAccount(expectedAccount) ?: return null
         return runCatching {
             db.readTransaction {
                 db.scalarString(
@@ -1306,10 +1382,10 @@ class AccountVaultLedger(
     }
 
     /** Persists (or clears when blank) a locally remembered share passcode for [shareId]. */
-    fun saveSharePassCode(shareId: String, passCode: String) {
+    fun saveSharePassCode(shareId: String, passCode: String, expectedAccount: String? = null) {
         val cleanId = shareId.trim()
         if (cleanId.isEmpty()) return
-        val db = activeDbOrNull() ?: return
+        val db = dbForAccount(expectedAccount) ?: return
         val cleanCode = passCode.trim()
         runCatching {
             db.transaction {
@@ -1327,10 +1403,10 @@ class AccountVaultLedger(
     }
 
     /** Reads the highest `ShareUpdateRecord.autoId` already synced for `(shareId, targetFolderId)`. */
-    fun getShareSyncCursor(shareId: String, targetFolderId: String): Long? {
+    fun getShareSyncCursor(shareId: String, targetFolderId: String, expectedAccount: String? = null): Long? {
         val cleanId = shareId.trim()
         if (cleanId.isEmpty()) return null
-        val db = activeDbOrNull() ?: return null
+        val db = dbForAccount(expectedAccount) ?: return null
         return runCatching {
             db.readTransaction {
                 db.scalarString(
@@ -1342,11 +1418,11 @@ class AccountVaultLedger(
     }
 
     /** Persists the latest `ShareUpdateRecord.autoId` watermark monotonically for `(shareId, targetFolderId)`. */
-    fun saveShareSyncCursor(shareId: String, targetFolderId: String, autoId: Long) {
+    fun saveShareSyncCursor(shareId: String, targetFolderId: String, autoId: Long, expectedAccount: String? = null) {
         val cleanId = shareId.trim()
         if (cleanId.isEmpty() || autoId <= 0L) return
-        val db = activeDbOrNull() ?: return
-        val account = _projection.value.account
+        val db = dbForAccount(expectedAccount) ?: return
+        val account = expectedAccount ?: _projection.value.account
         var raised = false
         runCatching {
             db.transaction {
@@ -1370,10 +1446,10 @@ class AccountVaultLedger(
     }
 
     /** Returns the set of `ShareInfo.newIds` already processed for `(shareId, targetFolderId)`. */
-    fun getShareSeenNewIds(shareId: String, targetFolderId: String): Set<String> {
+    fun getShareSeenNewIds(shareId: String, targetFolderId: String, expectedAccount: String? = null): Set<String> {
         val cleanId = shareId.trim()
         if (cleanId.isEmpty()) return emptySet()
-        val db = activeDbOrNull() ?: return emptySet()
+        val db = dbForAccount(expectedAccount) ?: return emptySet()
         return runCatching {
             db.readTransaction {
                 db.scalarString(
@@ -1385,10 +1461,10 @@ class AccountVaultLedger(
     }
 
     /** Persists the latest processed `ShareInfo.newIds` snapshot so stale unread tags aren't re-crawled. */
-    fun saveShareSeenNewIds(shareId: String, targetFolderId: String, newIds: Collection<String>) {
+    fun saveShareSeenNewIds(shareId: String, targetFolderId: String, newIds: Collection<String>, expectedAccount: String? = null) {
         val cleanId = shareId.trim()
         if (cleanId.isEmpty()) return
-        val db = activeDbOrNull() ?: return
+        val db = dbForAccount(expectedAccount) ?: return
         val encoded = newIds.asSequence().map(String::trim).filter(String::isNotEmpty).distinct().sorted().joinToString(",")
         runCatching {
             db.transaction {
@@ -1405,9 +1481,9 @@ class AccountVaultLedger(
         }
     }
 
-    /** Returns all local `shareId:targetFolderId -> autoId` watermarks for cloud multi-device sync. */
-    fun listAllShareSyncCursors(): Map<String, Long> {
-        val db = activeDbOrNull() ?: return emptyMap()
+    /** Returns all local `shareId:targetFolderId -> autoId` watermarks, or null if DB is unavailable/errored. */
+    fun listAllShareSyncCursorsOrNull(expectedAccount: String? = null): Map<String, Long>? {
+        val db = dbForAccount(expectedAccount) ?: return null
         return runCatching {
             db.readTransaction {
                 val out = LinkedHashMap<String, Long>()
@@ -1427,15 +1503,19 @@ class AccountVaultLedger(
                 }
                 out
             }
-        }.getOrDefault(emptyMap())
+        }.getOrNull()
     }
+
+    /** Returns all local `shareId:targetFolderId -> autoId` watermarks for cloud multi-device sync. */
+    fun listAllShareSyncCursors(expectedAccount: String? = null): Map<String, Long> =
+        listAllShareSyncCursorsOrNull(expectedAccount).orEmpty()
 
     /**
      * Monotonically merges remote `shareId:targetFolderId -> autoId` watermarks into local SQLite
-     * (taking `max(local, remote)` per key) and returns the complete merged map.
+     * (taking `max(local, remote)` per key) and returns the complete merged map, or null on DB error.
      */
-    fun mergeShareSyncCursors(remote: Map<String, Long>): Map<String, Long> {
-        val db = activeDbOrNull() ?: return emptyMap()
+    fun mergeShareSyncCursorsOrNull(remote: Map<String, Long>, expectedAccount: String? = null): Map<String, Long>? {
+        val db = dbForAccount(expectedAccount) ?: return null
         return runCatching {
             db.transaction {
                 val merged = LinkedHashMap<String, Long>()
@@ -1467,14 +1547,17 @@ class AccountVaultLedger(
                 }
                 merged
             }
-        }.getOrDefault(emptyMap())
+        }.getOrNull()
     }
 
+    fun mergeShareSyncCursors(remote: Map<String, Long>, expectedAccount: String? = null): Map<String, Long> =
+        mergeShareSyncCursorsOrNull(remote, expectedAccount).orEmpty()
+
     /** Reads the last verified `FollowedShare.shareUpdateTime` watermark for `(shareId, targetFolderId)`. */
-    fun getShareSyncUpdateTime(shareId: String, targetFolderId: String): String? {
+    fun getShareSyncUpdateTime(shareId: String, targetFolderId: String, expectedAccount: String? = null): String? {
         val cleanId = shareId.trim()
         if (cleanId.isEmpty()) return null
-        val db = activeDbOrNull() ?: return null
+        val db = dbForAccount(expectedAccount) ?: return null
         return runCatching {
             db.readTransaction {
                 db.scalarString(
@@ -1486,12 +1569,12 @@ class AccountVaultLedger(
     }
 
     /** Persists the latest `FollowedShare.shareUpdateTime` watermark monotonically for `(shareId, targetFolderId)`. */
-    fun saveShareSyncUpdateTime(shareId: String, targetFolderId: String, shareUpdateTime: String) {
+    fun saveShareSyncUpdateTime(shareId: String, targetFolderId: String, shareUpdateTime: String, expectedAccount: String? = null) {
         val cleanId = shareId.trim()
         val cleanTime = shareUpdateTime.trim()
         if (cleanId.isEmpty() || cleanTime.isEmpty()) return
-        val db = activeDbOrNull() ?: return
-        val account = _projection.value.account
+        val db = dbForAccount(expectedAccount) ?: return
+        val account = expectedAccount ?: _projection.value.account
         var raised = false
         runCatching {
             db.transaction {
@@ -1514,9 +1597,9 @@ class AccountVaultLedger(
         }
     }
 
-    /** Returns all local `shareId:targetFolderId -> shareUpdateTime` watermarks for cloud multi-device sync. */
-    fun listAllShareSyncUpdateTimes(): Map<String, String> {
-        val db = activeDbOrNull() ?: return emptyMap()
+    /** Returns all local `shareId:targetFolderId -> shareUpdateTime` watermarks, or null if DB is unavailable/errored. */
+    fun listAllShareSyncUpdateTimesOrNull(expectedAccount: String? = null): Map<String, String>? {
+        val db = dbForAccount(expectedAccount) ?: return null
         return runCatching {
             db.readTransaction {
                 val out = LinkedHashMap<String, String>()
@@ -1536,15 +1619,19 @@ class AccountVaultLedger(
                 }
                 out
             }
-        }.getOrDefault(emptyMap())
+        }.getOrNull()
     }
+
+    /** Returns all local `shareId:targetFolderId -> shareUpdateTime` watermarks for cloud multi-device sync. */
+    fun listAllShareSyncUpdateTimes(expectedAccount: String? = null): Map<String, String> =
+        listAllShareSyncUpdateTimesOrNull(expectedAccount).orEmpty()
 
     /**
      * Monotonically merges remote `shareId:targetFolderId -> shareUpdateTime` watermarks into local
-     * SQLite (keeping the newer timestamp per key) and returns the complete merged map.
+     * SQLite (keeping the newer timestamp per key) and returns the complete merged map, or null on DB error.
      */
-    fun mergeShareSyncUpdateTimes(remote: Map<String, String>): Map<String, String> {
-        val db = activeDbOrNull() ?: return emptyMap()
+    fun mergeShareSyncUpdateTimesOrNull(remote: Map<String, String>, expectedAccount: String? = null): Map<String, String>? {
+        val db = dbForAccount(expectedAccount) ?: return null
         return runCatching {
             db.transaction {
                 val merged = LinkedHashMap<String, String>()
@@ -1577,14 +1664,17 @@ class AccountVaultLedger(
                 }
                 merged
             }
-        }.getOrDefault(emptyMap())
+        }.getOrNull()
     }
 
+    fun mergeShareSyncUpdateTimes(remote: Map<String, String>, expectedAccount: String? = null): Map<String, String> =
+        mergeShareSyncUpdateTimesOrNull(remote, expectedAccount).orEmpty()
+
     /** Clears the saved update cursor for `(shareId, targetFolderId)`. */
-    fun clearShareSyncCursor(shareId: String, targetFolderId: String) {
+    fun clearShareSyncCursor(shareId: String, targetFolderId: String, expectedAccount: String? = null) {
         val cleanId = shareId.trim()
         if (cleanId.isEmpty()) return
-        val db = activeDbOrNull() ?: return
+        val db = dbForAccount(expectedAccount) ?: return
         runCatching {
             db.transaction {
                 db.execute(
@@ -1621,20 +1711,23 @@ class AccountVaultLedger(
                 val scopeFolderIds = preloadedScopeFolderIds ?: loadSubtreeFoldersSingleQueryInDb(db, parentFolderId).second
                 if (scopeFolderIds.isEmpty()) return@readTransaction null
                 var latest = 0L
-                val likePattern = "%$cleanId%"
+                val likePattern = "%${escapeSqlLike(cleanId)}%"
                 db.query(
                     """
-                    SELECT parent_ref, MAX(created_at)
+                    SELECT parent_ref, source, MAX(created_at)
                     FROM vault_nodes
-                    WHERE deleted_at IS NULL AND kind = 'FILE' AND restored_file_id IS NULL AND source LIKE ?
-                    GROUP BY parent_ref
+                    WHERE deleted_at IS NULL AND kind = 'FILE' AND restored_file_id IS NULL AND source LIKE ? ESCAPE '\'
+                    GROUP BY parent_ref, source
                     """.trimIndent(),
                     listOf(likePattern),
                 ).use { cursor ->
                     while (cursor.next()) {
                         val pRef = cursor.string(0) ?: continue
                         if (fromParentRef(pRef) !in scopeFolderIds) continue
-                        val maxTs = cursor.long(1) ?: 0L
+                        val rawSource = cursor.string(1).orEmpty()
+                        val parsedShareId = shareIdFromUrl(rawSource)
+                        if (parsedShareId != null && parsedShareId != cleanId) continue
+                        val maxTs = cursor.long(2) ?: 0L
                         if (maxTs > latest) latest = maxTs
                     }
                 }
@@ -1893,6 +1986,57 @@ class AccountVaultLedger(
         }
     }
 
+    /**
+     * Atomically verifies each candidate virtual folder in [folderNodeIds] (deepest-first) under
+     * the ledger lock and deletes ONLY those that still have zero active children (files or
+     * subfolders). Prevents check-then-delete races with background sync or failed moves.
+     */
+    suspend fun deleteVirtualFoldersIfStrictlyEmpty(
+        account: String,
+        folderNodeIds: List<String>,
+        nowMs: Long = Clock.System.now().toEpochMilliseconds(),
+    ): Result<LocalOpsReport> = withContext(Dispatchers.Default) {
+        withPikoLock(lock) {
+            if (folderNodeIds.isEmpty()) return@withPikoLock Result.success(LocalOpsReport(emptySet()))
+            val db = store.databaseFor(account)
+                ?: return@withPikoLock Result.failure(IllegalStateException("Durable database unavailable for active account"))
+            runCatching {
+                val ops = ArrayList<VaultOp>()
+                val plannedDeleted = HashSet<String>()
+                var ts = nowMs
+                db.readTransaction {
+                    for (nodeId in folderNodeIds) {
+                        val node = loadActiveNodeInDb(db, nodeId) ?: continue
+                        if (!node.isFolder) continue
+                        val vId = VirtualVaultLocation.of(nodeId)
+                        var hasRemainingChild = false
+                        db.query(
+                            "SELECT node_id FROM vault_nodes WHERE parent_ref = ? AND deleted_at IS NULL",
+                            listOf(vId),
+                        ).use { cursor ->
+                            while (cursor.next()) {
+                                val childId = cursor.string(0) ?: continue
+                                if (childId !in plannedDeleted) {
+                                    hasRemainingChild = true
+                                    break
+                                }
+                            }
+                        }
+                        if (!hasRemainingChild) {
+                            plannedDeleted += nodeId
+                            ops += VaultOp.DeleteNode(nodeId = nodeId, deletedAt = ts++)
+                        }
+                    }
+                }
+                if (ops.isEmpty()) {
+                    LocalOpsReport(emptySet())
+                } else {
+                    commitLocalOpsLocked(account, db, ops, nowMs)
+                }
+            }
+        }
+    }
+
     suspend fun applyRemoteBatches(
         account: String,
         remoteBatches: List<Pair<String, VaultOpBatch>>,
@@ -1975,9 +2119,124 @@ class AccountVaultLedger(
         }
     }
 
+    fun hasUnsyncedBatches(account: String): Boolean = withPikoLock(lock) {
+        val db = store.databaseFor(account) ?: return@withPikoLock false
+        runCatching {
+            db.readTransaction {
+                db.query("SELECT 1 FROM vault_batches WHERE synced = 0 AND materialized = 1 LIMIT 1").use { it.next() }
+            }
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Streams a memory-bounded page of unsynced materialized batches (at most [maxBatches] rows and
+     * roughly [maxJsonBytes] of `ops_json`, always returning at least 1 batch if any exist) so huge
+     * offline backlogs upload in O(1) Java heap.
+     */
+    fun listUnsyncedBatchesBounded(
+        account: String,
+        maxBatches: Int = 32,
+        maxJsonBytes: Long = 2_097_152L,
+    ): List<StoredVaultBatch> = withPikoLock(lock) {
+        val db = store.databaseFor(account) ?: return@withPikoLock emptyList()
+        val limit = maxBatches.coerceAtLeast(1)
+        val out = ArrayList<StoredVaultBatch>(limit.coerceAtMost(64))
+        var bytesAcc = 0L
+        db.readTransaction {
+            db.query(
+                """
+                SELECT batch_id, actor_id, actor_seq, logical_clock, parents_json, ops_json, digest,
+                       synced, remote_file_id, sync_state, created_at, materialized
+                FROM vault_batches
+                WHERE synced = 0 AND materialized = 1
+                ORDER BY logical_clock ASC, actor_id ASC, actor_seq ASC, batch_id ASC
+                LIMIT ?
+                """.trimIndent(),
+                listOf(limit.toLong()),
+            ).use { cursor ->
+                while (cursor.next()) {
+                    val rawOps = cursor.string(5).orEmpty()
+                    val estBytes = rawOps.length.toLong()
+                    if (out.isNotEmpty() && bytesAcc + estBytes > maxJsonBytes) break
+                    val batchId = cursor.string(0) ?: continue
+                    val actorId = cursor.string(1) ?: continue
+                    val actorSeq = cursor.long(2) ?: 0L
+                    val logicalClock = cursor.long(3) ?: 0L
+                    val parents = runCatching {
+                        json.decodeFromString(stringListSerializer, cursor.string(4).orEmpty())
+                    }.getOrDefault(emptyList())
+                    val ops = runCatching {
+                        json.decodeFromString(opListSerializer, rawOps)
+                    }.getOrNull() ?: continue
+                    val digest = cursor.string(6).orEmpty()
+                    val synced = (cursor.long(7) ?: 0L) != 0L
+                    val remoteFileId = cursor.string(8)
+                    val rawSyncState = cursor.string(9).orEmpty()
+                    val createdAt = cursor.long(10) ?: 0L
+                    val materialized = (cursor.long(11) ?: 1L) != 0L
+                    val syncState = VaultBatchSyncState.entries.firstOrNull { it.wireName == rawSyncState }
+                        ?: if (synced) VaultBatchSyncState.SYNCED else VaultBatchSyncState.PENDING
+                    out += StoredVaultBatch(
+                        batch = VaultOpBatch(
+                            schema = 1,
+                            batchId = batchId,
+                            actorId = actorId,
+                            actorSeq = actorSeq,
+                            logicalClock = logicalClock,
+                            createdAt = createdAt,
+                            parents = parents,
+                            ops = ops,
+                            digest = digest,
+                        ),
+                        synced = synced,
+                        remoteFileId = remoteFileId,
+                        syncState = syncState,
+                        materialized = materialized,
+                    )
+                    bytesAcc += estBytes
+                }
+            }
+        }
+        out
+    }
+
     fun listUnsyncedBatches(account: String): List<StoredVaultBatch> = withPikoLock(lock) {
         val db = store.databaseFor(account) ?: return@withPikoLock emptyList()
         readBatchesWhere(db, "WHERE synced = ? AND materialized = ?", listOf(0L, 1L))
+    }
+
+    fun markAllUnsyncedBatchesSpaceFull(account: String) = withPikoLock(lock) {
+        val db = store.databaseFor(account) ?: return@withPikoLock
+        runCatching {
+            db.execute(
+                "UPDATE vault_batches SET sync_state = ? WHERE synced = 0 AND materialized = 1",
+                listOf(VaultBatchSyncState.SPACE_FULL.wireName),
+            )
+            reloadSyncSummaryOnlyLocked(account, db)
+        }.logFailure(LEDGER_TAG, "Failed to mark unsynced vault batches space-full")
+    }
+
+    fun markBatchesSynced(account: String, syncedBatchIdsAndRemoteIds: List<Pair<String, String>>) = withPikoLock(lock) {
+        if (syncedBatchIdsAndRemoteIds.isEmpty()) return@withPikoLock
+        val db = store.databaseFor(account) ?: return@withPikoLock
+        runCatching {
+            db.transaction {
+                for ((batchId, remoteFileId) in syncedBatchIdsAndRemoteIds) {
+                    db.execute(
+                        "UPDATE vault_batches SET synced = ?, remote_file_id = ?, sync_state = ? WHERE batch_id = ?",
+                        listOf(1L, remoteFileId, VaultBatchSyncState.SYNCED.wireName, batchId),
+                    )
+                }
+            }
+            reloadSyncSummaryOnlyLocked(account, db)
+        }.logFailure(LEDGER_TAG, "Failed to batch-mark ${syncedBatchIdsAndRemoteIds.size} vault batches synced")
+    }
+
+    /** Notifies cursor sync listeners that local outbox batches have finished uploading. */
+    fun notifyCursorsReadyForSync(account: String) {
+        if (account.isNotBlank()) {
+            _shareSyncCursorSignal.tryEmit(account)
+        }
     }
 
     fun listAllBatches(account: String): List<StoredVaultBatch> = withPikoLock(lock) {
@@ -2309,14 +2568,18 @@ class AccountVaultLedger(
     /**
      * Records a freshly exported snapshot directly from `vault_nodes` into `vault_checkpoint_nodes`
      * in SQL (zero heap copy) and prunes covered synced non-leaf batches.
+     *
+     * Returns `true` ONLY when the local table digest still matches [meta.digest] and the SQLite
+     * transaction committed cleanly; callers MUST NOT delete remote history if this returns `false`.
      */
     fun retireCoveredSyncedBatchesFromCurrentNodes(
         account: String,
         meta: VaultCheckpointMeta,
         remoteFileName: String? = null,
-    ) = withPikoLock(lock) {
-        val db = store.databaseFor(account) ?: return@withPikoLock
+    ): Boolean = withPikoLock(lock) {
+        val db = store.databaseFor(account) ?: return@withPikoLock false
         runCatching {
+            var committed = false
             db.transaction {
                 val actualDigest = computeCheckpointDigestFromTableInTx(
                     db = db,
@@ -2326,7 +2589,10 @@ class AccountVaultLedger(
                     coveredBatchIds = meta.coveredBatchIds,
                     leafBatchIds = meta.leafBatchIds,
                 )
-                if (!actualDigest.equals(meta.digest, ignoreCase = true)) return@transaction
+                if (!actualDigest.equals(meta.digest, ignoreCase = true)) {
+                    PikoLog.w(LEDGER_TAG, "Skipped local checkpoint retirement: vault_nodes changed after snapshot export")
+                    return@transaction
+                }
                 db.execute("DELETE FROM vault_checkpoint_nodes")
                 db.execute("INSERT INTO vault_checkpoint_nodes SELECT * FROM vault_nodes")
                 writeCheckpointMetaInTx(db, meta)
@@ -2340,9 +2606,13 @@ class AccountVaultLedger(
                         db.execute("DELETE FROM vault_batches WHERE batch_id = ? AND synced = 1", listOf(cid))
                     }
                 }
+                committed = true
             }
-            reloadSyncSummaryOnlyLocked(account, db)
-        }.logFailure(LEDGER_TAG, "Failed to record local vault checkpoint from current nodes")
+            if (committed) {
+                reloadSyncSummaryOnlyLocked(account, db)
+            }
+            committed
+        }.logFailure(LEDGER_TAG, "Failed to record local vault checkpoint from current nodes").getOrDefault(false)
     }
 
     suspend fun applyCheckpointSnapshot(
@@ -2560,11 +2830,23 @@ class AccountVaultLedger(
                     } else {
                         existing
                     }
+                    // Preserve restore semantics: only apply a tombstone if its delete stamp is >= the
+                    // winning node's active update/restore stamp; an older delete must NEVER re-kill a
+                    // newer restore!
+                    val tombstoneWins = delWinner.deletedClock != null && (
+                        winner.deletedAt != null ||
+                            compareStamp(
+                                delWinner.deletedClock,
+                                delWinner.deletedActor.orEmpty(),
+                                winner.updatedClock,
+                                winner.updatedActor,
+                            ) >= 0
+                        )
                     winner.copy(
                         createdAt = minOf(existing.createdAt, incoming.createdAt),
-                        deletedAt = delWinner.deletedAt,
-                        deletedClock = delWinner.deletedClock,
-                        deletedActor = delWinner.deletedActor,
+                        deletedAt = if (tombstoneWins) delWinner.deletedAt else null,
+                        deletedClock = if (tombstoneWins) delWinner.deletedClock else null,
+                        deletedActor = if (tombstoneWins) delWinner.deletedActor else null,
                     )
                 }
                 upsertCheckpointNodeInTx(db, "vault_checkpoint_nodes", resolved)
@@ -2715,6 +2997,9 @@ class AccountVaultLedger(
             when (op) {
                 is VaultOp.UpsertFolder -> {
                     val existing = loadNodeInTx(db, op.nodeId)
+                    if (existing != null && compareStamp(clock, actor, existing.updatedClock, existing.updatedActor) < 0) {
+                        continue
+                    }
                     if (existing != null) {
                         dirtyParents += existing.parentFolderId
                         touched += existing.parentFolderId
@@ -2744,6 +3029,9 @@ class AccountVaultLedger(
                 }
                 is VaultOp.UpsertFile -> {
                     val existing = loadNodeInTx(db, op.nodeId)
+                    if (existing != null && compareStamp(clock, actor, existing.updatedClock, existing.updatedActor) < 0) {
+                        continue
+                    }
                     if (existing != null) {
                         dirtyParents += existing.parentFolderId
                         touched += existing.parentFolderId
@@ -2773,6 +3061,7 @@ class AccountVaultLedger(
                 is VaultOp.RenameNode -> {
                     val existing = loadNodeInTx(db, op.nodeId) ?: continue
                     if (!existing.isActive) continue
+                    if (compareStamp(clock, actor, existing.updatedClock, existing.updatedActor) < 0) continue
                     val record = existing.copy(
                         name = op.newName,
                         updatedAt = op.updatedAt,
@@ -2787,6 +3076,9 @@ class AccountVaultLedger(
                     val existing = loadNodeInTx(db, op.nodeId)
                     if (existing == null || !existing.isActive) {
                         skippedMoves += op.nodeId
+                        continue
+                    }
+                    if (compareStamp(clock, actor, existing.updatedClock, existing.updatedActor) < 0) {
                         continue
                     }
                     if (VirtualVaultLocation.isVirtualFolder(op.newParentFolderId)) {
@@ -2818,6 +3110,16 @@ class AccountVaultLedger(
                     val targets = collectSubtreeIdsInTx(db, op.nodeId)
                     for (targetId in targets) {
                         val existing = loadNodeInTx(db, targetId) ?: continue
+                        if (existing.deletedClock != null &&
+                            compareStamp(clock, actor, existing.deletedClock, existing.deletedActor.orEmpty()) < 0
+                        ) {
+                            continue
+                        }
+                        if (existing.isActive &&
+                            compareStamp(clock, actor, existing.updatedClock, existing.updatedActor) < 0
+                        ) {
+                            continue
+                        }
                         if (existing.isFolder) needsFullStatsRebuild = true
                         val tombstoned = existing.copy(
                             deletedAt = op.deletedAt,
@@ -2833,6 +3135,11 @@ class AccountVaultLedger(
                     needsFullStatsRebuild = true
                     for (snap in op.nodes) {
                         val existing = loadNodeInTx(db, snap.nodeId)
+                        if (existing != null && !existing.isActive && existing.deletedClock != null &&
+                            compareStamp(clock, actor, existing.deletedClock, existing.deletedActor.orEmpty()) < 0
+                        ) {
+                            continue
+                        }
                         val record = if (existing == null) {
                             NodeRecord(
                                 nodeId = snap.nodeId,
@@ -2875,6 +3182,7 @@ class AccountVaultLedger(
                 is VaultOp.MarkRestored -> {
                     val existing = loadNodeInTx(db, op.nodeId) ?: continue
                     if (!existing.isActive) continue
+                    if (compareStamp(clock, actor, existing.updatedClock, existing.updatedActor) < 0) continue
                     val record = existing.copy(
                         restoredFileId = op.restoredFileId,
                         updatedAt = op.updatedAt,
@@ -2950,7 +3258,7 @@ class AccountVaultLedger(
             val dirtyParents = LinkedHashSet<String>()
             var needsFullStats = false
             for (meta in orderedNew) {
-                val ops = loadBatchOpsInTx(db, meta.batchId) ?: continue
+                val ops = loadBatchOpsOrThrowInTx(db, meta.batchId)
                 if (ops.isEmpty()) continue
                 val report = applyOpsInTx(db, meta.logicalClock, meta.actorId, ops)
                 touched += report.touchedFolders
@@ -2978,7 +3286,7 @@ class AccountVaultLedger(
         val canonicalReady = sortBatchMetaTopologically(readyUncovered)
         val touched = LinkedHashSet<String>()
         for (meta in canonicalReady) {
-            val ops = loadBatchOpsInTx(db, meta.batchId) ?: continue
+            val ops = loadBatchOpsOrThrowInTx(db, meta.batchId)
             if (ops.isEmpty()) continue
             val report = applyOpsInTx(db, meta.logicalClock, meta.actorId, ops)
             touched += report.touchedFolders
@@ -3859,10 +4167,12 @@ class AccountVaultLedger(
         return out
     }
 
-    private fun loadBatchOpsInTx(db: PikoTreeDatabase, batchId: String): List<VaultOp>? {
+    private fun loadBatchOpsOrThrowInTx(db: PikoTreeDatabase, batchId: String): List<VaultOp> {
         val raw = db.scalarString("SELECT ops_json FROM vault_batches WHERE batch_id = ?", listOf(batchId))
-            ?: return null
-        return runCatching { json.decodeFromString(opListSerializer, raw) }.getOrNull()
+            ?: throw IllegalStateException("Missing vault batch ops row during replay: $batchId")
+        return runCatching { json.decodeFromString(opListSerializer, raw) }.getOrElse { err ->
+            throw IllegalStateException("Corrupt vault batch ops_json during replay: $batchId", err)
+        }
     }
 
     private fun readBatchesWhere(
@@ -4039,6 +4349,13 @@ class AccountVaultLedger(
 
         private fun fromParentRef(parentRef: String): String =
             if (parentRef.startsWith(REAL_PARENT_PREFIX)) parentRef.removePrefix(REAL_PARENT_PREFIX) else parentRef
+
+        private fun escapeSqlLike(raw: String): String = buildString(raw.length) {
+            for (ch in raw) {
+                if (ch == '\\' || ch == '%' || ch == '_') append('\\')
+                append(ch)
+            }
+        }
 
         private fun compareStamp(clockA: Long, actorA: String, clockB: Long, actorB: String): Int {
             val c = clockA.compareTo(clockB)

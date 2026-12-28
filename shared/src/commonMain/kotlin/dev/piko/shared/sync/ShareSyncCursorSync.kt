@@ -120,8 +120,10 @@ class ShareSyncCursorSync(
 
     private suspend fun sync(account: String, ledger: AccountVaultLedger): Map<String, Long> {
         checkAccount(account)
-        val localCursorsBefore = ledger.listAllShareSyncCursors()
-        val localUpdateTimesBefore = ledger.listAllShareSyncUpdateTimes()
+        val localCursorsBefore = ledger.listAllShareSyncCursorsOrNull(account)
+            ?: throw IllegalStateException("Durable database unavailable for share cursor read")
+        val localUpdateTimesBefore = ledger.listAllShareSyncUpdateTimesOrNull(account)
+            ?: throw IllegalStateException("Durable database unavailable for share update-time read")
         val text = remote.read(account)
         checkAccount(account)
         val remoteState = if (text != null) {
@@ -132,19 +134,28 @@ class ShareSyncCursorSync(
         } else {
             SyncState()
         }
-        val mergedCursors = ledger.mergeShareSyncCursors(remoteState.cursors)
-        val mergedUpdateTimes = ledger.mergeShareSyncUpdateTimes(remoteState.updateTimes)
+        val mergedCursors = ledger.mergeShareSyncCursorsOrNull(remoteState.cursors, account)
+            ?: throw IllegalStateException("Durable database unavailable for share cursor merge")
+        val mergedUpdateTimes = ledger.mergeShareSyncUpdateTimesOrNull(remoteState.updateTimes, account)
+            ?: throw IllegalStateException("Durable database unavailable for share update-time merge")
         val hasAny = mergedCursors.isNotEmpty() || mergedUpdateTimes.isNotEmpty()
-        val pushed = hasAny && (mergedCursors != remoteState.cursors || mergedUpdateTimes != remoteState.updateTimes)
+        val needsPush = hasAny && (mergedCursors != remoteState.cursors || mergedUpdateTimes != remoteState.updateTimes)
+        // Causal ordering guard: do NOT publish advanced cursors/updateTimes to cloud while local
+        // vault reference batches are still unsynced; wait until VaultOpsSync finishes uploading them!
+        val hasUnsyncedVaultBatches = needsPush && ledger.hasUnsyncedBatches(account)
+        val pushed = needsPush && !hasUnsyncedVaultBatches
         if (pushed) {
             checkAccount(account)
             remote.write(account, encode(mergedCursors, mergedUpdateTimes), now())
             checkAccount(account)
+        } else if (hasUnsyncedVaultBatches) {
+            PikoLog.d(TAG, "Deferring share sync cursor push until local vault-ops outbox drains")
         }
         PikoLog.i(
             TAG,
             "Share sync cursors synced: cursors(local=${localCursorsBefore.size}, remote=${if (text == null) "none" else remoteState.cursors.size.toString()}, merged=${mergedCursors.size}), " +
-                "updateTimes(local=${localUpdateTimesBefore.size}, remote=${if (text == null) "none" else remoteState.updateTimes.size.toString()}, merged=${mergedUpdateTimes.size}), pushed=$pushed",
+                "updateTimes(local=${localUpdateTimesBefore.size}, remote=${if (text == null) "none" else remoteState.updateTimes.size.toString()}, merged=${mergedUpdateTimes.size}), " +
+                "pushed=$pushed, deferredOutbox=$hasUnsyncedVaultBatches",
         )
         return mergedCursors
     }

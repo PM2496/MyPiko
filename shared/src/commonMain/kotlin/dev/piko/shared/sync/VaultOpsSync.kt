@@ -185,20 +185,19 @@ class VaultOpsSync(
 
     private suspend fun runSyncCycle(boundClient: PikPakClient, ledger: AccountVaultLedger): VaultOpsSyncOutcome {
         val round = ++syncRoundCounter
+        if (round == 1L) cleanupStaleTempSnapshots()
         val cycleMark = TimeSource.Monotonic.markNow()
         val account = boundClient.account
         requireBoundClient(boundClient)
-        val unsyncedBefore = ledger.listUnsyncedBatches(account)
+        val hasUnsyncedBefore = ledger.hasUnsyncedBatches(account)
         val folderId = try {
-            resolveVaultOpsFolder(boundClient, createIfNeeded = unsyncedBefore.isNotEmpty())
+            resolveVaultOpsFolder(boundClient, createIfNeeded = hasUnsyncedBefore)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (err: Throwable) {
             if (isSpaceNotEnough(err)) {
                 PikoLog.w(TAG, "Cloud storage full while creating .piko/vault-ops folder; keeping local reference tree intact")
-                unsyncedBefore.forEach { stored ->
-                    ledger.markBatchSyncState(account, stored.batch.batchId, VaultBatchSyncState.SPACE_FULL)
-                }
+                ledger.markAllUnsyncedBatchesSpaceFull(account)
                 return VaultOpsSyncOutcome.SPACE_FULL
             }
             throw err
@@ -222,7 +221,9 @@ class VaultOpsSync(
             }
             requireBoundClient(boundClient)
 
-            // 1. Bootstrap from latest verified COMPLETE checkpoint snapshot if present and not already applied.
+            // 1. Apply/merge all unapplied verified COMPLETE checkpoint snapshots (newest first).
+            //    Iterating past already-applied snapshots ensures independent peer compaction branches
+            //    from concurrent devices are also merged instead of silently skipped!
             val snapshotFiles = remoteListing.filter { stat ->
                 !stat.isFolder && !stat.trashed && stat.phase == TaskPhase.COMPLETE &&
                     stat.name.startsWith(SNAPSHOT_PREFIX) && stat.name.endsWith(FILE_SUFFIX)
@@ -236,7 +237,7 @@ class VaultOpsSync(
                         TAG,
                         "VaultOpsSync[#$round] snapshot skipped (already applied, size=${snapFile.sizeBytes}B, listMs=${listMark.elapsedNow().inWholeMilliseconds}, heap=${heapSummary()})",
                     )
-                    break
+                    continue
                 }
                 val snapMark = TimeSource.Monotonic.markNow()
                 val tmpSnap = newTempSnapshotPath("pull")
@@ -262,7 +263,6 @@ class VaultOpsSync(
                         if (stats.touchedFolders.isNotEmpty() && clients.currentClient.value === boundClient) {
                             driveRepo.applyChange(DriveChange.ContentsChanged(stats.touchedFolders))
                         }
-                        break
                     } else {
                         PikoLog.w(
                             TAG,
@@ -361,6 +361,11 @@ class VaultOpsSync(
                             PikoLog.w(TAG, "Ignoring malformed vault-op batch (size=${bytes.size})")
                             continue
                         }
+                        val expectedBatchId = batchIdFromFileName(remoteFile.name)
+                        if (decoded.batchId != expectedBatchId) {
+                            PikoLog.w(TAG, "Ignoring vault-op batch with filename/payload batchId mismatch (size=${bytes.size})")
+                            continue
+                        }
                         totalDecoded++
                         chunk += remoteFile.id to decoded
                         chunkRawBytes += bytes.size.toLong()
@@ -412,8 +417,7 @@ class VaultOpsSync(
         }
 
         var pushedCount = 0
-        val pendingOutbox = ledger.listUnsyncedBatches(account)
-        if (pendingOutbox.isNotEmpty()) {
+        if (ledger.hasUnsyncedBatches(account)) {
             val targetFolderId = folderId ?: try {
                 resolveVaultOpsFolder(boundClient, createIfNeeded = true)
             } catch (cancelled: CancellationException) {
@@ -421,47 +425,65 @@ class VaultOpsSync(
             } catch (err: Throwable) {
                 if (isSpaceNotEnough(err)) {
                     PikoLog.w(TAG, "Cloud storage full while creating .piko/vault-ops folder; keeping local reference tree intact")
-                    pendingOutbox.forEach { stored ->
-                        ledger.markBatchSyncState(account, stored.batch.batchId, VaultBatchSyncState.SPACE_FULL)
-                    }
+                    ledger.markAllUnsyncedBatchesSpaceFull(account)
                     return VaultOpsSyncOutcome.SPACE_FULL
                 }
                 throw err
             } ?: return VaultOpsSyncOutcome.PENDING_RETRY
 
-            for (stored in pendingOutbox) {
+            // Stream unsynced outbox in memory-bounded pages so large offline backlogs never OOM.
+            while (true) {
                 requireBoundClient(boundClient)
-                val existingRemote = remoteByBatchId[stored.batch.batchId]
-                if (existingRemote != null && verifyMatchingRemoteBatch(boundClient, existingRemote.id, stored.batch)) {
-                    ledger.markBatchSynced(account, stored.batch.batchId, existingRemote.id)
-                    pushedCount++
-                    continue
-                }
-                val fileName = "$FILE_PREFIX${stored.batch.batchId}$FILE_SUFFIX"
-                val payloadBytes = AccountVaultLedger.encodeBatch(stored.batch).encodeToByteArray()
-                val uploaded = uploadRemoteBytes(boundClient, targetFolderId, fileName, payloadBytes)
-                val err = uploaded.exceptionOrNull()
-                if (err != null) {
-                    if (err is CancellationException) throw err
-                    if (err.isPikPakDuplicateNameError()) {
-                        val refreshed = runSuspendCatching { boundClient.listFiles(targetFolderId) }.getOrNull().orEmpty()
-                        val matched = refreshed.firstOrNull { !it.isFolder && !it.trashed && it.name == fileName && it.phase == TaskPhase.COMPLETE }
-                        if (matched != null && verifyMatchingRemoteBatch(boundClient, matched.id, stored.batch)) {
-                            ledger.markBatchSynced(account, stored.batch.batchId, matched.id)
+                val page = ledger.listUnsyncedBatchesBounded(account, maxBatches = 32, maxJsonBytes = pullChunkMaxBytes)
+                if (page.isEmpty()) break
+                val syncedInPage = ArrayList<Pair<String, String>>(page.size)
+                try {
+                    for (stored in page) {
+                        requireBoundClient(boundClient)
+                        val existingRemote = remoteByBatchId[stored.batch.batchId]
+                        if (existingRemote != null && verifyMatchingRemoteBatch(boundClient, existingRemote.id, stored.batch)) {
+                            syncedInPage += stored.batch.batchId to existingRemote.id
                             pushedCount++
                             continue
                         }
+                        val fileName = "$FILE_PREFIX${stored.batch.batchId}$FILE_SUFFIX"
+                        val payloadBytes = AccountVaultLedger.encodeBatch(stored.batch).encodeToByteArray()
+                        val uploaded = uploadRemoteBytes(boundClient, targetFolderId, fileName, payloadBytes)
+                        val err = uploaded.exceptionOrNull()
+                        if (err != null) {
+                            if (err is CancellationException) throw err
+                            if (err.isPikPakDuplicateNameError()) {
+                                val refreshed = runSuspendCatching { boundClient.listFiles(targetFolderId) }.getOrNull().orEmpty()
+                                val matched = refreshed.firstOrNull { !it.isFolder && !it.trashed && it.name == fileName && it.phase == TaskPhase.COMPLETE }
+                                if (matched != null && verifyMatchingRemoteBatch(boundClient, matched.id, stored.batch)) {
+                                    syncedInPage += stored.batch.batchId to matched.id
+                                    pushedCount++
+                                    continue
+                                }
+                            }
+                            if (isSpaceNotEnough(err)) {
+                                PikoLog.w(TAG, "Cloud storage full while syncing vault-op ${stored.batch.batchId}; keeping local reference tree intact")
+                                if (syncedInPage.isNotEmpty()) {
+                                    ledger.markBatchesSynced(account, syncedInPage)
+                                    syncedInPage.clear()
+                                }
+                                ledger.markBatchSyncState(account, stored.batch.batchId, VaultBatchSyncState.SPACE_FULL)
+                                return VaultOpsSyncOutcome.SPACE_FULL
+                            }
+                            throw err
+                        }
+                        syncedInPage += stored.batch.batchId to uploaded.getOrThrow()
+                        pushedCount++
                     }
-                    if (isSpaceNotEnough(err)) {
-                        PikoLog.w(TAG, "Cloud storage full while syncing vault-op ${stored.batch.batchId}; keeping local reference tree intact")
-                        ledger.markBatchSyncState(account, stored.batch.batchId, VaultBatchSyncState.SPACE_FULL)
-                        return VaultOpsSyncOutcome.SPACE_FULL
+                } finally {
+                    if (syncedInPage.isNotEmpty()) {
+                        ledger.markBatchesSynced(account, syncedInPage)
                     }
-                    throw err
                 }
-                ledger.markBatchSynced(account, stored.batch.batchId, uploaded.getOrThrow())
-                pushedCount++
             }
+        }
+        if (pushedCount > 0 && !ledger.hasUnsyncedBatches(account)) {
+            ledger.notifyCursorsReadyForSync(account)
         }
 
         // 3. Streaming history compaction behind verified COMPLETE snapshot (disk-backed, O(1) heap).
@@ -560,7 +582,11 @@ class VaultOpsSync(
                 }
             }
 
-            ledger.retireCoveredSyncedBatchesFromCurrentNodes(account, meta, remoteFileName = snapName)
+            val localRetired = ledger.retireCoveredSyncedBatchesFromCurrentNodes(account, meta, remoteFileName = snapName)
+            if (!localRetired) {
+                PikoLog.w(TAG, "VaultOpsSync[#$round] compaction aborted remote cleanup: local checkpoint retirement did not commit")
+                return
+            }
             val leafSet = meta.leafBatchIds.toHashSet()
             val obsoleteFileIds = ArrayList<String>(obsoleteSnapshots)
             for (stat in freshListing) {
@@ -627,6 +653,17 @@ class VaultOpsSync(
 
     private fun deleteQuietly(path: Path) {
         runCatching { SystemFileSystem.delete(path, mustExist = false) }
+    }
+
+    /** Removes orphaned temp snapshot files left behind by a previous hard crash or kill. */
+    private fun cleanupStaleTempSnapshots() {
+        runCatching {
+            for (child in SystemFileSystem.list(SystemTemporaryDirectory)) {
+                if (child.name.startsWith("piko-vault-snap-") && child.name.endsWith(".json")) {
+                    deleteQuietly(child)
+                }
+            }
+        }
     }
 
     private suspend fun resolveVaultOpsFolder(boundClient: PikPakClient, createIfNeeded: Boolean): String? {

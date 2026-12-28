@@ -819,7 +819,7 @@ internal class FolderIndexCoordinator(
     suspend fun isFolderGone(folderId: String): Boolean {
         if (LocalLocation.isLocal(folderId)) return false
         if (VirtualVaultLocation.isVirtualFolder(folderId)) {
-            return ctx.vaultLedger?.hasVirtualFolder(folderId) != true
+            return ctx.vaultLedger?.virtualFolderPresence(folderId) == AccountVaultLedger.VirtualFolderPresence.MISSING
         }
         return getFileDetail(folderId).fold(onSuccess = { it.trashed }, onFailure = { it is PikPakException }).also { gone ->
             if (gone) {

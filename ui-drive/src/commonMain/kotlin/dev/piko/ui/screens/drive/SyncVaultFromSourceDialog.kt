@@ -670,7 +670,7 @@ internal fun SyncVaultFromSourceDialog(
                     syncMode == VaultShareIncrementalSync.SyncMode.FAST_UPDATES -> tr("极速同步更新", "Fast sync", "高速同期", "빠른 동기화", "極速同步更新")
                     else -> tr("全量核对补全", "Full sync", "全件同期", "전체 동기화", "全量核對補齊")
                 },
-                enabled = !discovering && !syncing && selectedSources.isNotEmpty() && ledger != null && account != null,
+                enabled = !discovering && !probing && !syncing && selectedSources.isNotEmpty() && ledger != null && account != null,
                 onClick = {
                     val targets = selectedSources.toList()
                     if (targets.isEmpty()) return@PikoDialogConfirm
@@ -689,10 +689,10 @@ internal fun SyncVaultFromSourceDialog(
                     progress = null
                     batchStepLabel = ""
                     syncJob = scope.launch {
+                        val allTouched = LinkedHashSet<String>()
                         try {
                             // Ensure we have the freshest cloud share-sync cursors before checking feeds.
                             services.shareSyncCursorSync.syncNow()
-                            val allTouched = LinkedHashSet<String>()
                             var totalAdded = 0
                             var totalSkipped = 0
                             var totalFoldersScanned = 0
@@ -703,7 +703,7 @@ internal fun SyncVaultFromSourceDialog(
                             // Preload the virtual folder skeleton once for the entire batch (saves N-1 SQLite queries)
                             // and fetch followed shares' `shareUpdateTime` once (~0.3s) so unchanged links skip `/review/all`!
                             val sharedDataSource = driveRepo.asShareTreeDataSource()
-                            val sharedSkeleton = if (!isSingle) {
+                            var sharedSkeleton = if (!isSingle) {
                                 VaultShareIncrementalSync.preloadFolderSkeleton(targetLedger, folderId)
                             } else {
                                 null
@@ -759,6 +759,10 @@ internal fun SyncVaultFromSourceDialog(
                                     totalAdded += outcome.addedFiles
                                     totalSkipped += outcome.skippedFiles
                                     totalFoldersScanned += outcome.foldersScanned
+                                    if (!isSingle && outcome.addedFolders > 0) {
+                                        // Refresh shared skeleton so subsequent links in the batch see newly created folders.
+                                        sharedSkeleton = VaultShareIncrementalSync.preloadFolderSkeleton(targetLedger, folderId)
+                                    }
                                     if (chosenMode == VaultShareIncrementalSync.SyncMode.FAST_UPDATES &&
                                         outcome.foldersScanned == 0 &&
                                         !outcome.serverUpdatesAvailable
@@ -789,10 +793,7 @@ internal fun SyncVaultFromSourceDialog(
                                 }
                             }
 
-                            if (allTouched.isNotEmpty()) {
-                                driveRepo.applyChange(DriveChange.ContentsChanged(allTouched))
-                            }
-                            // Immediately push newly advanced cursors to cloud for other devices.
+                            // Immediately push newly advanced cursors to cloud for other devices (deferred if outbox unsynced).
                             scope.launch { services.shareSyncCursorSync.syncNow() }
 
                             if (isSingle && singleOutcome != null) {
@@ -878,6 +879,9 @@ internal fun SyncVaultFromSourceDialog(
                         } catch (_: CancellationException) {
                             syncing = false
                         } finally {
+                            if (allTouched.isNotEmpty()) {
+                                driveRepo.applyChange(DriveChange.ContentsChanged(allTouched))
+                            }
                             syncJob = null
                             batchStepLabel = ""
                         }

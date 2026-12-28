@@ -46,6 +46,8 @@ object VaultSourceOrganizer {
         internal val moves: List<PlannedVaultMove>,
         internal val mixedShellIdsToPrune: List<String>,
         internal val existingDirectFolderByName: Map<String, String>, // name -> nodeId
+        internal val planAccount: String? = null,
+        internal val planLedgerRevision: Long = -1L,
     ) {
         val canExecute: Boolean get() = moves.isNotEmpty() || mixedShellIdsToPrune.isNotEmpty()
     }
@@ -96,6 +98,9 @@ object VaultSourceOrganizer {
         ledger: AccountVaultLedger,
         parentFolderId: String,
     ): SourceGroupPlan = withContext(Dispatchers.Default) {
+        val snapProj = ledger.projection.value
+        val planAccount = snapProj.account
+        val planLedgerRevision = snapProj.revision
         val (folders, directCountsByFolder) = ledger.readSubtreeFolderSkeletonAndSourceCounts(parentFolderId)
         val folderById = HashMap<String, AccountVaultLedger.FolderLightRow>(folders.size * 2)
         val childFoldersByParent = LinkedHashMap<String, MutableList<AccountVaultLedger.FolderLightRow>>()
@@ -201,6 +206,17 @@ object VaultSourceOrganizer {
             }
         }
 
+        val groupKeyByCanonicalName = HashMap<String, String>(groupNameByKey.size)
+        for ((key, gName) in groupNameByKey) {
+            groupKeyByCanonicalName[gName] = key
+        }
+        val targetGroupNames = groupNameByKey.values.toHashSet()
+        // Any existing direct folder reused as a destination group root MUST NEVER be pruned!
+        val protectedFolderIds = HashSet<String>()
+        for (gName in targetGroupNames) {
+            existingDirectFolderByName[gName]?.let(protectedFolderIds::add)
+        }
+
         val moves = ArrayList<PlannedVaultMove>()
         val mixedShellIds = ArrayList<String>()
         val mixedFoldersToSplit = HashSet<String>()
@@ -209,10 +225,15 @@ object VaultSourceOrganizer {
         val previewFolderMoves = HashMap<String, Int>()
         val previewFileMoves = HashMap<String, Int>()
 
-        fun planMixedFolder(folder: AccountVaultLedger.FolderLightRow, relPath: List<String>): Boolean {
+        fun planMixedFolder(
+            folder: AccountVaultLedger.FolderLightRow,
+            relPath: List<String>,
+            keepOwnGroupKey: String? = null,
+            protectFolder: Boolean = false,
+        ): Boolean {
             val vId = VirtualVaultLocation.of(folder.nodeId)
             mixedFoldersToSplit += folder.nodeId
-            var hasRemainingUntouched = false
+            var hasRemainingUntouched = protectFolder || folder.nodeId in protectedFolderIds
 
             for (child in childFoldersByParent[vId].orEmpty()) {
                 val childVId = VirtualVaultLocation.of(child.nodeId)
@@ -225,20 +246,30 @@ object VaultSourceOrganizer {
                     }
                     childSources.size == 1 && childUnsourced == 0 -> {
                         val key = childSources.keys.single()
-                        val fileCount = childSources.getValue(key)
-                        val groupName = groupNameByKey.getValue(key)
-                        moves += PlannedVaultMove.WholeFolder(
-                            folderNodeId = child.nodeId,
-                            folderName = child.name,
-                            groupKey = key,
-                            groupFolderName = groupName,
-                            relativePathNames = relPath,
-                        )
-                        previewFileCounts[key] = (previewFileCounts[key] ?: 0) + fileCount
-                        previewFolderMoves[key] = (previewFolderMoves[key] ?: 0) + 1
+                        if (keepOwnGroupKey != null && key == keepOwnGroupKey) {
+                            // Belongs to this canonical group folder: keep in place!
+                            hasRemainingUntouched = true
+                        } else {
+                            val fileCount = childSources.getValue(key)
+                            val groupName = groupNameByKey.getValue(key)
+                            moves += PlannedVaultMove.WholeFolder(
+                                folderNodeId = child.nodeId,
+                                folderName = child.name,
+                                groupKey = key,
+                                groupFolderName = groupName,
+                                relativePathNames = relPath,
+                            )
+                            previewFileCounts[key] = (previewFileCounts[key] ?: 0) + fileCount
+                            previewFolderMoves[key] = (previewFolderMoves[key] ?: 0) + 1
+                        }
                     }
                     else -> {
-                        val childKept = planMixedFolder(child, relPath + child.name)
+                        val childKept = planMixedFolder(
+                            folder = child,
+                            relPath = relPath + child.name,
+                            keepOwnGroupKey = keepOwnGroupKey,
+                            protectFolder = false,
+                        )
                         if (childKept) hasRemainingUntouched = true
                     }
                 }
@@ -252,7 +283,7 @@ object VaultSourceOrganizer {
                     continue
                 }
                 val norm = file.source?.let(::normOf)
-                if (norm == null) {
+                if (norm == null || (keepOwnGroupKey != null && norm.key == keepOwnGroupKey)) {
                     hasRemainingUntouched = true
                 } else {
                     val groupName = groupNameByKey.getValue(norm.key)
@@ -268,14 +299,13 @@ object VaultSourceOrganizer {
                 }
             }
 
-            if (!hasRemainingUntouched) {
+            if (!hasRemainingUntouched && !protectFolder && folder.nodeId !in protectedFolderIds) {
                 mixedShellIds += folder.nodeId
             }
             return hasRemainingUntouched
         }
 
         // Inspect direct virtual folders under parentFolderId.
-        val targetGroupNames = groupNameByKey.values.toHashSet()
         var emptyDuplicateShellCount = 0
         for (folder in directFolders) {
             val vId = VirtualVaultLocation.of(folder.nodeId)
@@ -316,7 +346,15 @@ object VaultSourceOrganizer {
                     }
                 }
                 else -> {
-                    planMixedFolder(folder, listOf(folder.name))
+                    val ownKey = groupKeyByCanonicalName[folder.name]
+                    val isCanonicalGroup = ownKey != null && existingDirectFolderByName[folder.name] == folder.nodeId
+                    if (isCanonicalGroup) {
+                        // Canonical target group folder that got mixed with foreign sources:
+                        // keep its own source in place, move only foreign sources out, NEVER delete it!
+                        planMixedFolder(folder, emptyList(), keepOwnGroupKey = ownKey, protectFolder = true)
+                    } else {
+                        planMixedFolder(folder, listOf(folder.name))
+                    }
                 }
             }
         }
@@ -370,19 +408,24 @@ object VaultSourceOrganizer {
             alreadyOrganizedFolderCount = alreadyOrganizedFolderCount,
             emptyDuplicateShellCount = emptyDuplicateShellCount,
             moves = moves,
-            mixedShellIdsToPrune = mixedShellIds,
+            mixedShellIdsToPrune = mixedShellIds.filterNot { it in protectedFolderIds },
             existingDirectFolderByName = existingDirectFolderByName,
+            planAccount = planAccount,
+            planLedgerRevision = planLedgerRevision,
         )
     }
 
     /**
-     * Executes [plan] by emitting minimal local [VaultOp] batches to [ledger].
+     * Executes [plan] by streaming minimal local [VaultOp] batches to [ledger], checking for plan
+     * staleness, tracking skipped moves, and pruning shell folders ONLY after atomically verifying
+     * they remain strictly empty under the ledger lock.
      */
     suspend fun executeGroupBySource(
         ledger: AccountVaultLedger,
         account: String,
         plan: SourceGroupPlan,
         nowMs: Long = Clock.System.now().toEpochMilliseconds(),
+        onBatchTouched: (Set<String>) -> Unit = {},
     ): Result<SourceGroupOutcome> = withContext(Dispatchers.Default) {
         runCatching {
             if (!plan.canExecute) {
@@ -396,13 +439,39 @@ object VaultSourceOrganizer {
                 )
             }
 
-            val allOps = ArrayList<VaultOp>(plan.moves.size + plan.groups.size * 2 + plan.mixedShellIdsToPrune.size)
+            val currentProj = ledger.projection.value
+            if (plan.planAccount != null && plan.planAccount != account) {
+                throw IllegalStateException("Active account changed since grouping preview; please reopen and retry.")
+            }
+            if (plan.planLedgerRevision >= 0L && currentProj.revision != plan.planLedgerRevision) {
+                throw IllegalStateException("Directory contents changed since grouping preview; please refresh preview and retry.")
+            }
+
+            val pendingOps = ArrayList<VaultOp>(MAX_OPS_PER_BATCH)
             // Cache of (parentVirtualOrRealFolderId, childFolderName) -> childVirtualFolderId
             val createdOrKnownFolderIds = HashMap<Pair<String, String>, String>()
             for ((name, nodeId) in plan.existingDirectFolderByName) {
                 createdOrKnownFolderIds[plan.parentFolderId to name] = VirtualVaultLocation.of(nodeId)
             }
             var timestamp = nowMs
+            val touched = LinkedHashSet<String>()
+            var batchesCommitted = 0
+            var anySkippedMoves = false
+
+            suspend fun flushPendingOps() {
+                if (pendingOps.isEmpty()) return
+                val chunk = pendingOps.toList()
+                pendingOps.clear()
+                val report = ledger.applyLocalOpsWithReport(account, chunk, nowMs = timestamp++).getOrThrow()
+                if (report.skippedMoveIds.isNotEmpty()) {
+                    anySkippedMoves = true
+                }
+                if (report.touchedFolders.isNotEmpty()) {
+                    touched += report.touchedFolders
+                    onBatchTouched(report.touchedFolders)
+                }
+                batchesCommitted++
+            }
 
             fun ensureChildFolder(parentId: String, name: String): String {
                 val cacheKey = parentId to name
@@ -414,7 +483,7 @@ object VaultSourceOrganizer {
                     return existing.id
                 }
                 val newNodeId = PikoDurableStore.randomHexId(8)
-                allOps += VaultOp.UpsertFolder(
+                pendingOps += VaultOp.UpsertFolder(
                     nodeId = newNodeId,
                     parentFolderId = parentId,
                     name = name,
@@ -439,7 +508,7 @@ object VaultSourceOrganizer {
                 val destParent = resolveDestinationFolder(move.groupFolderName, move.relativePathNames)
                 when (move) {
                     is PlannedVaultMove.WholeFolder -> {
-                        allOps += VaultOp.MoveNode(
+                        pendingOps += VaultOp.MoveNode(
                             nodeId = move.folderNodeId,
                             newParentFolderId = destParent,
                             updatedAt = timestamp++,
@@ -447,7 +516,7 @@ object VaultSourceOrganizer {
                         foldersMoved++
                     }
                     is PlannedVaultMove.SingleFile -> {
-                        allOps += VaultOp.MoveNode(
+                        pendingOps += VaultOp.MoveNode(
                             nodeId = move.fileNodeId,
                             newParentFolderId = destParent,
                             updatedAt = timestamp++,
@@ -455,22 +524,27 @@ object VaultSourceOrganizer {
                         filesMoved++
                     }
                 }
+                if (pendingOps.size >= MAX_OPS_PER_BATCH) {
+                    flushPendingOps()
+                }
             }
+            flushPendingOps()
 
-            // Delete only mixed shell folders that had all children relocated (deepest first).
-            for (shellNodeId in plan.mixedShellIdsToPrune) {
-                allOps += VaultOp.DeleteNode(
-                    nodeId = shellNodeId,
-                    deletedAt = timestamp++,
-                )
-            }
-
-            val touched = LinkedHashSet<String>()
-            var batchesCommitted = 0
-            for (chunk in allOps.chunked(MAX_OPS_PER_BATCH)) {
-                val report = ledger.applyLocalOpsWithReport(account, chunk, nowMs = timestamp++).getOrThrow()
-                touched += report.touchedFolders
-                batchesCommitted++
+            // Atomically prune mixed/duplicate shell folders ONLY if zero moves were skipped AND
+            // each candidate folder is verified to have 0 active children inside the ledger lock!
+            if (!anySkippedMoves && plan.mixedShellIdsToPrune.isNotEmpty()) {
+                for (shellChunk in plan.mixedShellIdsToPrune.chunked(MAX_OPS_PER_BATCH)) {
+                    val report = ledger.deleteVirtualFoldersIfStrictlyEmpty(
+                        account = account,
+                        folderNodeIds = shellChunk,
+                        nowMs = timestamp++,
+                    ).getOrThrow()
+                    if (report.touchedFolders.isNotEmpty()) {
+                        touched += report.touchedFolders
+                        onBatchTouched(report.touchedFolders)
+                        batchesCommitted++
+                    }
+                }
             }
 
             SourceGroupOutcome(
