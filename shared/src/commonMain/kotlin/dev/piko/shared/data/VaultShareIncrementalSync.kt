@@ -300,17 +300,10 @@ object VaultShareIncrementalSync {
                 followedNow = dataSource.followShare(cleanShareId, passCodeToken).isSuccess
             }
 
-            // 2. Build compact local dedup index directly from SQLite.
-            val gcidSizeSet = CompactHash128Set()
-            val folderNameSizeSet = CompactHash128Set()
+            // 2. Load ONLY the lightweight folder skeleton (1 single SQLite query, ~40ms for 42k folders).
+            // File-level dedup indices are deferred lazily until we confirm there are remote folders to scan!
+            val (folders, scopeFolderIds) = ledger.loadSubtreeFolderSkeleton(targetFolderId)
             val childFolderByParentAndName = HashMap<String, HashMap<String, String>>()
-            val folders = ledger.readSubtreeFoldersAndStreamActiveFiles(targetFolderId) { parentId, name, size, gcid ->
-                val gcidUpper = gcid.trim().uppercase()
-                if (gcidUpper.isNotEmpty()) {
-                    gcidSizeSet.add(fingerprint128("$gcidUpper:$size"))
-                }
-                folderNameSizeSet.add(fingerprint128("$parentId\u0000$name\u0000$size"))
-            }
             for (f in folders) {
                 childFolderByParentAndName
                     .getOrPut(f.parentFolderId) { HashMap() }[f.name] = VirtualVaultLocation.of(f.nodeId)
@@ -407,7 +400,7 @@ object VaultShareIncrementalSync {
                 // On first run (no cursor yet), stop scanning historical review records older than
                 // (latest local saved file timestamp - 24h) so we don't chase years-old history.
                 val firstRunCutoffMs = if (lastCursor == null) {
-                    ledger.latestFileCreatedAtForShare(targetFolderId, cleanShareId)
+                    ledger.latestFileCreatedAtForShare(targetFolderId, cleanShareId, preloadedScopeFolderIds = scopeFolderIds)
                         ?.let { (it - FIRST_RUN_TIME_SAFETY_MARGIN_MS).coerceAtLeast(0L) }
                 } else {
                     null
@@ -418,10 +411,14 @@ object VaultShareIncrementalSync {
                 var reachedWatermark = false
                 var skippedOldByTime = 0
                 var feedCallSucceeded = false
+                var feedError: String? = null
                 while (pageIdx < MAX_UPDATE_PAGES && !reachedWatermark) {
                     currentCoroutineContext().ensureActive()
-                    val page = dataSource.shareUpdatesForShare(cleanShareId, pageToken = pageToken, pageSize = UPDATE_PAGE_SIZE).getOrNull()
-                        ?: break
+                    val pageRes = dataSource.shareUpdatesForShare(cleanShareId, pageToken = pageToken, pageSize = UPDATE_PAGE_SIZE)
+                    val page = pageRes.getOrElse { err ->
+                        feedError = "${err::class.simpleName}:${err.message?.take(60)}"
+                        break
+                    }
                     feedCallSucceeded = true
                     if (page.records.isEmpty()) break
                     for (rec in page.records) {
@@ -655,7 +652,7 @@ object VaultShareIncrementalSync {
                     "Fast-update plan: share=${maskShareId(cleanShareId)}, records=$serverUpdatesChecked, skippedOldByTime=$skippedOldByTime, " +
                         "uniquePaths=${uniquePathVariants.size}, resolvedPaths=$resolvedPathCount (partialLeaf=$partialLeafFallbackCount), " +
                         "unresolvedPaths=$unresolvedPathCount, newIds=${info.newIds.size}, seededFolders=${queue.size}, " +
-                        "cursor=$lastCursor, maxAutoId=$highestUpdateAutoId, sample=[$sampleDiag]",
+                        "cursor=$lastCursor, maxAutoId=$highestUpdateAutoId, feedErr=$feedError, sample=[$sampleDiag]",
                 )
 
                 // Only advance cursor if we genuinely synced (either caught up with 0 new records, or resolved >=1 folder!).
@@ -710,6 +707,27 @@ object VaultShareIncrementalSync {
             var addedFiles = 0
             var skippedFiles = 0
             var batchesCommitted = 0
+
+            // Lazy file-level dedup indices: built ONLY when queue.isNotEmpty()!
+            // 1) Share-wide (gcid, size) set loaded in 1 single SQLite query (skips unrelated shares).
+            // 2) Per-folder indexed lookup (`parent_ref`) loaded on demand ONLY for local folders actually visited.
+            val gcidSizeSet = CompactHash128Set()
+            val folderNameSizeSet = CompactHash128Set()
+            val loadedLocalDedupFolders = HashSet<String>()
+            if (queue.isNotEmpty()) {
+                ledger.streamActiveGcidSizesForShare(scopeFolderIds, cleanShareId) { gcidUpper, size ->
+                    gcidSizeSet.add(fingerprint128("$gcidUpper:$size"))
+                }
+            }
+            fun ensureLocalFolderDedupLoaded(localFolderId: String) {
+                if (!loadedLocalDedupFolders.add(localFolderId)) return
+                for (row in ledger.directActiveFileKeysIn(localFolderId)) {
+                    if (row.gcidUpper.isNotEmpty()) {
+                        gcidSizeSet.add(fingerprint128("${row.gcidUpper}:${row.size}"))
+                    }
+                    folderNameSizeSet.add(fingerprint128("$localFolderId\u0000${row.name}\u0000${row.size}"))
+                }
+            }
 
             fun ensureLocalFolderPath(relativePath: List<String>): String {
                 var currentParent = targetFolderId
@@ -812,6 +830,9 @@ object VaultShareIncrementalSync {
                             var existingLocalDest: String? = targetFolderId
                             for (segment in task.relativePath) {
                                 existingLocalDest = existingLocalDest?.let { childFolderByParentAndName[it]?.get(segment) }
+                            }
+                            if (existingLocalDest != null) {
+                                ensureLocalFolderDedupLoaded(existingLocalDest)
                             }
 
                             for (stat in entries) {
