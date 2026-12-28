@@ -35,6 +35,7 @@ import androidx.compose.ui.unit.dp
 import dev.piko.shared.data.DriveChange
 import dev.piko.shared.data.VaultShareIncrementalSync
 import dev.piko.shared.i18n.tr
+import dev.piko.shared.log.PikoLog
 import dev.piko.shared.notice.PikoErrorMapper
 import dev.piko.shared.state.asShareTreeDataSource
 import dev.piko.ui.LocalPikoServices
@@ -129,6 +130,8 @@ internal fun SyncVaultFromSourceDialog(
             shareId = src.shareId,
             passCode = src.savedPassCode,
             sourceUrl = src.rawUrl,
+            preloadedLatestFileCreatedAtMs = src.latestLocalCreatedAtMs,
+            usePreloadedLatestFileCreatedAt = true,
         )
             .onSuccess { probed ->
                 probeResult = probed
@@ -595,18 +598,35 @@ internal fun SyncVaultFromSourceDialog(
                     }
                     val p = progress
                     if (p != null) {
-                        Text(
-                            tr(
+                        val statusLine = when {
+                            p.phaseLabel == "fast_probe" && p.foldersScanned == 0 -> tr(
+                                "正在拉取服务端更新动态…",
+                                "Fetching server update feed…",
+                                "更新履歴を取得中…",
+                                "업데이트 내역 조회 중…",
+                                "正在拉取伺服器更新動態…",
+                            )
+                            p.phaseLabel == "resolve_paths" && p.foldersScanned == 0 -> tr(
+                                "正在并发解析变更路径（${p.currentFolderName}）…",
+                                "Resolving changed paths (${p.currentFolderName})…",
+                                "変更パスを解析中（${p.currentFolderName}）…",
+                                "변경 경로 확인 중 (${p.currentFolderName})…",
+                                "正在並發解析變更路徑（${p.currentFolderName}）…",
+                            )
+                            else -> tr(
                                 "已扫描 ${p.foldersScanned} 个目录 · ${p.filesScanned} 个文件 · 新增 ${p.addedFiles} · 跳过 ${p.skippedFiles}",
                                 "Scanned ${p.foldersScanned} folders · ${p.filesScanned} files · +${p.addedFiles} new · ${p.skippedFiles} skipped",
                                 "${p.foldersScanned} フォルダー・${p.filesScanned} ファイル確認（+${p.addedFiles} 新規 / ${p.skippedFiles} 済）",
                                 "${p.foldersScanned}개 폴더 · ${p.filesScanned}개 파일 확인 (+${p.addedFiles} / 건너뜀 ${p.skippedFiles})",
                                 "已掃描 ${p.foldersScanned} 個資料夾 · ${p.filesScanned} 個檔案 · 新增 ${p.addedFiles} · 略過 ${p.skippedFiles}",
-                            ),
+                            )
+                        }
+                        Text(
+                            statusLine,
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                        if (p.currentFolderName.isNotBlank()) {
+                        if (p.currentFolderName.isNotBlank() && p.phaseLabel != "resolve_paths") {
                             Text(
                                 p.currentFolderName,
                                 style = MaterialTheme.typography.labelSmall,
@@ -670,6 +690,13 @@ internal fun SyncVaultFromSourceDialog(
                             var failedLinks = 0
                             var singleOutcome: VaultShareIncrementalSync.SyncOutcome? = null
 
+                            // Preload the virtual folder skeleton once for the entire batch (saves N-1 SQLite queries).
+                            val sharedSkeleton = if (!isSingle) {
+                                VaultShareIncrementalSync.preloadFolderSkeleton(targetLedger, folderId)
+                            } else {
+                                null
+                            }
+
                             for ((index, src) in targets.withIndex()) {
                                 if (!isSingle) {
                                     batchStepLabel = tr(
@@ -694,6 +721,9 @@ internal fun SyncVaultFromSourceDialog(
                                     selectedRootFolderIds = chosenSubfolders,
                                     autoFollow = autoFollow,
                                     fallbackToFullScanIfNoFeed = chosenMode != VaultShareIncrementalSync.SyncMode.FAST_UPDATES,
+                                    preloadedFolderSkeleton = sharedSkeleton,
+                                    preloadedLatestFileCreatedAtMs = src.latestLocalCreatedAtMs,
+                                    usePreloadedLatestFileCreatedAt = true,
                                     onProgress = { progress = it },
                                 )
                                 result.onSuccess { outcome ->
@@ -722,6 +752,11 @@ internal fun SyncVaultFromSourceDialog(
                                         }
                                         return@launch
                                     } else {
+                                        val masked = if (src.shareId.length <= 6) "***" else "${src.shareId.take(4)}…"
+                                        PikoLog.w(
+                                            "VaultShareSync",
+                                            "Batch link sync failed (${index + 1}/${targets.size}, share=$masked): ${err::class.simpleName}: ${err.message?.take(80)}",
+                                        )
                                         failedLinks++
                                     }
                                 }

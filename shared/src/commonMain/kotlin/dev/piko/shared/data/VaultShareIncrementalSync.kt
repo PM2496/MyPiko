@@ -9,6 +9,7 @@ import io.github.nihildigit.pikpak.shareIdFromUrl
 import kotlin.time.Clock
 import kotlin.time.Instant
 import kotlin.time.TimeSource
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -16,6 +17,8 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /**
@@ -40,8 +43,9 @@ object VaultShareIncrementalSync {
     private const val DEFAULT_CONCURRENCY = 6
     private const val MAX_CONCURRENCY = 8
     private const val PIPELINE_CAPACITY = 2
-    private const val MAX_UPDATE_PAGES = 10
+    private const val MAX_UPDATE_PAGES = 4
     private const val UPDATE_PAGE_SIZE = 50
+    private const val DEAD_FORMAT_ABORT_THRESHOLD = 18
     private const val FIRST_RUN_TIME_SAFETY_MARGIN_MS = 24L * 60L * 60L * 1000L
 
     enum class SyncMode {
@@ -57,7 +61,22 @@ object VaultShareIncrementalSync {
         val rawUrl: String,
         val existingFileCount: Int,
         val savedPassCode: String,
+        val latestLocalCreatedAtMs: Long? = null,
     )
+
+    class PreloadedFolderSkeleton internal constructor(
+        internal val folders: List<AccountVaultLedger.FolderLightRow>,
+        internal val scopeFolderIds: Set<String>,
+    )
+
+    /** Preloads the virtual folder skeleton once so multi-link batch sync avoids repeating SQLite queries. */
+    suspend fun preloadFolderSkeleton(
+        ledger: AccountVaultLedger,
+        folderId: String,
+    ): PreloadedFolderSkeleton = withContext(Dispatchers.Default) {
+        val (folders, scope) = ledger.loadSubtreeFolderSkeleton(folderId)
+        PreloadedFolderSkeleton(folders, scope)
+    }
 
     data class RemoteSubfolderOption(
         val remoteId: String,
@@ -115,18 +134,21 @@ object VaultShareIncrementalSync {
         ledger: AccountVaultLedger,
         folderId: String,
     ): List<DetectedShareSource> = withContext(Dispatchers.Default) {
-        val (_, countsByFolder) = ledger.readSubtreeFolderSkeletonAndSourceCounts(folderId)
+        val rows = ledger.readSubtreeSourceStats(folderId)
         val countByShareId = LinkedHashMap<String, Int>()
         val rawByShareId = LinkedHashMap<String, String>()
-        for ((_, sourceMap) in countsByFolder) {
-            for ((rawSrc, count) in sourceMap) {
-                val trimmed = rawSrc.trim()
-                if (trimmed.isEmpty() || count <= 0) continue
-                val shareId = shareIdFromUrl(trimmed)?.takeIf { it.isNotBlank() } ?: continue
-                countByShareId[shareId] = (countByShareId[shareId] ?: 0) + count
-                if (shareId !in rawByShareId) {
-                    rawByShareId[shareId] = trimmed
-                }
+        val latestTsByShareId = HashMap<String, Long>()
+        for (row in rows) {
+            val trimmed = row.source.trim()
+            if (trimmed.isEmpty() || row.count <= 0) continue
+            val shareId = shareIdFromUrl(trimmed)?.takeIf { it.isNotBlank() } ?: continue
+            countByShareId[shareId] = (countByShareId[shareId] ?: 0) + row.count
+            if (shareId !in rawByShareId) {
+                rawByShareId[shareId] = trimmed
+            }
+            val prevTs = latestTsByShareId[shareId] ?: 0L
+            if (row.latestCreatedAt > prevTs) {
+                latestTsByShareId[shareId] = row.latestCreatedAt
             }
         }
         countByShareId.entries
@@ -141,6 +163,7 @@ object VaultShareIncrementalSync {
                     rawUrl = raw,
                     existingFileCount = count,
                     savedPassCode = remembered.ifBlank { embedded },
+                    latestLocalCreatedAtMs = latestTsByShareId[shareId]?.takeIf { it > 0L },
                 )
             }
     }
@@ -157,6 +180,8 @@ object VaultShareIncrementalSync {
         shareId: String,
         passCode: String = "",
         sourceUrl: String = "https://mypikpak.com/s/$shareId",
+        preloadedLatestFileCreatedAtMs: Long? = null,
+        usePreloadedLatestFileCreatedAt: Boolean = false,
     ): Result<ShareSyncProbe> = withContext(Dispatchers.Default) {
         runSuspendCatching {
             val cleanShareId = shareId.trim()
@@ -216,8 +241,12 @@ object VaultShareIncrementalSync {
 
             val lastCursor = ledger.getShareSyncCursor(cleanShareId, targetFolderId)
             val firstRunCutoffMs = if (lastCursor == null) {
-                ledger.latestFileCreatedAtForShare(targetFolderId, cleanShareId)
-                    ?.let { (it - FIRST_RUN_TIME_SAFETY_MARGIN_MS).coerceAtLeast(0L) }
+                val latestLocalTs = if (usePreloadedLatestFileCreatedAt) {
+                    preloadedLatestFileCreatedAtMs
+                } else {
+                    ledger.latestFileCreatedAtForShare(targetFolderId, cleanShareId)
+                }
+                latestLocalTs?.let { (it - FIRST_RUN_TIME_SAFETY_MARGIN_MS).coerceAtLeast(0L) }
             } else {
                 null
             }
@@ -226,7 +255,7 @@ object VaultShareIncrementalSync {
             val pendingSinceCursor = when {
                 lastCursor != null -> records.count { it.autoId > lastCursor }
                 firstRunCutoffMs != null -> records.count { rec ->
-                    val ts = parseIsoMillis(rec.updatedAt) ?: parseIsoMillis(rec.createdAt)
+                    val ts = parseTimestampMillis(rec.updatedAt) ?: parseTimestampMillis(rec.createdAt)
                     ts == null || ts >= firstRunCutoffMs
                 }
                 else -> records.size
@@ -272,6 +301,9 @@ object VaultShareIncrementalSync {
         autoFollow: Boolean = false,
         fallbackToFullScanIfNoFeed: Boolean = true,
         concurrency: Int = DEFAULT_CONCURRENCY,
+        preloadedFolderSkeleton: PreloadedFolderSkeleton? = null,
+        preloadedLatestFileCreatedAtMs: Long? = null,
+        usePreloadedLatestFileCreatedAt: Boolean = false,
         nowMs: () -> Long = { Clock.System.now().toEpochMilliseconds() },
         onProgress: (SyncProgress) -> Unit = {},
     ): Result<SyncOutcome> = withContext(Dispatchers.Default) {
@@ -300,9 +332,13 @@ object VaultShareIncrementalSync {
                 followedNow = dataSource.followShare(cleanShareId, passCodeToken).isSuccess
             }
 
-            // 2. Load ONLY the lightweight folder skeleton (1 single SQLite query, ~40ms for 42k folders).
+            // 2. Load ONLY the lightweight folder skeleton (1 single SQLite query, reused across batch links).
             // File-level dedup indices are deferred lazily until we confirm there are remote folders to scan!
-            val (folders, scopeFolderIds) = ledger.loadSubtreeFolderSkeleton(targetFolderId)
+            val (folders, scopeFolderIds) = if (preloadedFolderSkeleton != null) {
+                preloadedFolderSkeleton.folders to preloadedFolderSkeleton.scopeFolderIds
+            } else {
+                ledger.loadSubtreeFolderSkeleton(targetFolderId)
+            }
             val childFolderByParentAndName = HashMap<String, HashMap<String, String>>()
             for (f in folders) {
                 childFolderByParentAndName
@@ -326,24 +362,46 @@ object VaultShareIncrementalSync {
                 singleRootFolder.name == targetFolderName &&
                 singleRootFolder.name !in existingTopNames
 
-            // Memoized remote listing cache to prevent re-fetching shared prefix folders during path resolution.
-            val remoteListingCache = HashMap<String, List<FileStat>>()
-            remoteListingCache[""] = rootEntries
+            // Concurrency-safe memoized remote listing cache with in-flight deduplication so parallel
+            // path resolution workers never fetch the same remote folder twice.
+            val remoteListingCacheMutex = Mutex()
+            val remoteListingCache = HashMap<String, CompletableDeferred<List<FileStat>>>()
+            remoteListingCache[""] = CompletableDeferred(rootEntries)
 
             suspend fun listRemoteFolderAllPages(remoteFolderId: String): List<FileStat> {
-                remoteListingCache[remoteFolderId]?.let { return it }
-                val collected = ArrayList<FileStat>()
-                var nextToken = ""
-                var firstPage = true
-                while (firstPage || nextToken.isNotEmpty()) {
-                    currentCoroutineContext().ensureActive()
-                    val page = dataSource.shareFolderPage(cleanShareId, passCodeToken, remoteFolderId, nextToken).getOrThrow()
-                    collected.addAll(page.files)
-                    nextToken = page.nextPageToken
-                    firstPage = false
+                val (deferred, isOwner) = remoteListingCacheMutex.withLock {
+                    val existing = remoteListingCache[remoteFolderId]
+                    if (existing != null) {
+                        existing to false
+                    } else {
+                        val created = CompletableDeferred<List<FileStat>>()
+                        remoteListingCache[remoteFolderId] = created
+                        created to true
+                    }
                 }
-                remoteListingCache[remoteFolderId] = collected
-                return collected
+                if (!isOwner) return deferred.await()
+                return try {
+                    val collected = ArrayList<FileStat>()
+                    var nextToken = ""
+                    var firstPage = true
+                    while (firstPage || nextToken.isNotEmpty()) {
+                        currentCoroutineContext().ensureActive()
+                        val page = dataSource.shareFolderPage(cleanShareId, passCodeToken, remoteFolderId, nextToken).getOrThrow()
+                        collected.addAll(page.files)
+                        nextToken = page.nextPageToken
+                        firstPage = false
+                    }
+                    deferred.complete(collected)
+                    collected
+                } catch (err: Throwable) {
+                    remoteListingCacheMutex.withLock {
+                        if (remoteListingCache[remoteFolderId] === deferred) {
+                            remoteListingCache.remove(remoteFolderId)
+                        }
+                    }
+                    deferred.completeExceptionally(err)
+                    throw err
+                }
             }
 
             data class RemoteFolderTask(
@@ -364,6 +422,7 @@ object VaultShareIncrementalSync {
             var highestUpdateAutoId = 0L
             var allowSaveCursor = false
 
+            val effectiveConcurrency = concurrency.coerceIn(1, MAX_CONCURRENCY)
             val hasSubfolderScope = !selectedRootFolderIds.isNullOrEmpty()
             val effectiveBaseRemoteId = if (stripSingleRoot) singleRootFolder!!.id else ""
 
@@ -400,8 +459,12 @@ object VaultShareIncrementalSync {
                 // On first run (no cursor yet), stop scanning historical review records older than
                 // (latest local saved file timestamp - 24h) so we don't chase years-old history.
                 val firstRunCutoffMs = if (lastCursor == null) {
-                    ledger.latestFileCreatedAtForShare(targetFolderId, cleanShareId, preloadedScopeFolderIds = scopeFolderIds)
-                        ?.let { (it - FIRST_RUN_TIME_SAFETY_MARGIN_MS).coerceAtLeast(0L) }
+                    val latestLocalTs = if (usePreloadedLatestFileCreatedAt) {
+                        preloadedLatestFileCreatedAtMs
+                    } else {
+                        ledger.latestFileCreatedAtForShare(targetFolderId, cleanShareId, preloadedScopeFolderIds = scopeFolderIds)
+                    }
+                    latestLocalTs?.let { (it - FIRST_RUN_TIME_SAFETY_MARGIN_MS).coerceAtLeast(0L) }
                 } else {
                     null
                 }
@@ -428,7 +491,7 @@ object VaultShareIncrementalSync {
                             break
                         }
                         if (firstRunCutoffMs != null) {
-                            val recMs = parseIsoMillis(rec.updatedAt) ?: parseIsoMillis(rec.createdAt)
+                            val recMs = parseTimestampMillis(rec.updatedAt) ?: parseTimestampMillis(rec.createdAt)
                             if (recMs != null && recMs < firstRunCutoffMs) {
                                 skippedOldByTime++
                                 reachedWatermark = true
@@ -465,6 +528,27 @@ object VaultShareIncrementalSync {
                     uniquePathVariants += (withLeaf ?: base) to (if (withLeaf != null) base else null)
                 }
 
+                // Privacy-safe structural diagnostic sample (logged IMMEDIATELY before path resolution!).
+                val sampleDiag = collectedRecords.firstOrNull()?.let { rec ->
+                    val segs = normalizeUpdateFolderPath(rec.folderPath, rec.folderName)
+                    val firstSeg = segs.firstOrNull().orEmpty()
+                    val lastSeg = segs.lastOrNull().orEmpty()
+                    val fids = parseUpdateFileIds(rec.fileIds)
+                    val parsedTs = parseTimestampMillis(rec.updatedAt) ?: parseTimestampMillis(rec.createdAt)
+                    "recType=${rec.recordType},fpLen=${rec.folderPath.length},fnLen=${rec.folderName.length}," +
+                        "hasSlash=${'/' in rec.folderPath},hasGt=${'>' in rec.folderPath},hasJson=${'[' in rec.folderPath}," +
+                        "segs=${segs.size},firstIdLike=${looksLikePikPakId(firstSeg)},lastIdLike=${looksLikePikPakId(lastSeg)}," +
+                        "fids=${fids.size},fid0IdLike=${looksLikePikPakId(fids.firstOrNull().orEmpty())}," +
+                        "uLen=${rec.updatedAt.length},cLen=${rec.createdAt.length},tsOk=${parsedTs != null}"
+                } ?: "none"
+
+                PikoLog.i(
+                    TAG,
+                    "Fast-update feed: share=${maskShareId(cleanShareId)}, pages=$pageIdx, records=$serverUpdatesChecked, " +
+                        "skippedOldByTime=$skippedOldByTime, cutoffMs=$firstRunCutoffMs, uniquePaths=${uniquePathVariants.size}, " +
+                        "newIds=${info.newIds.size}, cursor=$lastCursor, feedErr=$feedError, sample=[$sampleDiag]",
+                )
+
                 // Pre-index both root folders AND (when singleRootFolder != null) its immediate children
                 // by name AND by remote ID so owner-prefixed / ID-based / root-omitted paths all resolve!
                 val rootChildrenForMatch = rootEntries.filter { it.isFolder }
@@ -488,23 +572,21 @@ object VaultShareIncrementalSync {
                     }
                 }
 
-                var resolvedPathCount = 0
-                var unresolvedPathCount = 0
-                var partialLeafFallbackCount = 0
+                data class PathResolveResult(
+                    val task: RemoteFolderTask?,
+                    val partialLeafFallback: Boolean = false,
+                )
 
-                suspend fun resolveAndEnqueuePath(segments: List<String>): Boolean {
+                suspend fun resolvePathCandidate(segments: List<String>): PathResolveResult {
                     if (segments.isEmpty()) {
-                        if (visitedRemoteFolders.add(effectiveBaseRemoteId)) {
-                            queue.addLast(
-                                RemoteFolderTask(
-                                    remoteFolderId = effectiveBaseRemoteId,
-                                    relativePath = emptyList(),
-                                    displayName = shareTitle,
-                                    pruneUnchangedSubfolders = true,
-                                ),
-                            )
-                        }
-                        return true
+                        return PathResolveResult(
+                            RemoteFolderTask(
+                                remoteFolderId = effectiveBaseRemoteId,
+                                relativePath = emptyList(),
+                                displayName = shareTitle,
+                                pruneUnchangedSubfolders = true,
+                            ),
+                        )
                     }
 
                     val candidateStarts = ArrayList<Pair<String, Pair<List<String>, List<String>>>>()
@@ -538,6 +620,7 @@ object VaultShareIncrementalSync {
                         val curRel = ArrayList(startRel)
                         var matchedSteps = 0
                         var fullMatch = true
+                        var partialLeaf = false
                         for (idx in remaining.indices) {
                             val seg = remaining[idx]
                             val children = listRemoteFolderAllPages(curRemoteId)
@@ -556,7 +639,7 @@ object VaultShareIncrementalSync {
                                 val isLast = idx == remaining.lastIndex
                                 val matchesFileInCur = isLast && children.any { !it.isFolder && (it.name == seg || it.id == seg) }
                                 if (matchesFileInCur || (isLast && matchedSteps > 0)) {
-                                    partialLeafFallbackCount++
+                                    partialLeaf = true
                                     break
                                 }
                                 fullMatch = false
@@ -564,29 +647,78 @@ object VaultShareIncrementalSync {
                             }
                         }
                         if (fullMatch && (matchedSteps > 0 || remaining.isEmpty())) {
-                            if (visitedRemoteFolders.add(curRemoteId)) {
-                                queue.addLast(
-                                    RemoteFolderTask(
-                                        remoteFolderId = curRemoteId,
-                                        relativePath = curRel,
-                                        displayName = curRel.lastOrNull() ?: shareTitle,
-                                        pruneUnchangedSubfolders = true,
-                                    ),
-                                )
-                            }
-                            return true
+                            return PathResolveResult(
+                                task = RemoteFolderTask(
+                                    remoteFolderId = curRemoteId,
+                                    relativePath = curRel,
+                                    displayName = curRel.lastOrNull() ?: shareTitle,
+                                    pruneUnchangedSubfolders = true,
+                                ),
+                                partialLeafFallback = partialLeaf,
+                            )
                         }
                     }
-                    return false
+                    return PathResolveResult(null)
                 }
 
-                for ((primarySegs, fallbackSegs) in uniquePathVariants) {
-                    val resolved = resolveAndEnqueuePath(primarySegs) ||
-                        (fallbackSegs != null && resolveAndEnqueuePath(fallbackSegs))
-                    if (resolved) {
-                        resolvedPathCount++
-                    } else {
-                        unresolvedPathCount++
+                var resolvedPathCount = 0
+                var unresolvedPathCount = 0
+                var partialLeafFallbackCount = 0
+                var abortedDeadFormat = false
+
+                // Resolve update paths concurrently in bounded waves with live UI progress and
+                // an early dead-format circuit breaker (prevents burning hundreds of API calls on
+                // an incompatible path prefix).
+                val pathList = uniquePathVariants.toList()
+                var pathIdx = 0
+                while (pathIdx < pathList.size) {
+                    currentCoroutineContext().ensureActive()
+                    val waveEnd = (pathIdx + effectiveConcurrency).coerceAtMost(pathList.size)
+                    val wave = pathList.subList(pathIdx, waveEnd)
+                    val waveResults = coroutineScope {
+                        wave.map { (primarySegs, fallbackSegs) ->
+                            async {
+                                val primary = resolvePathCandidate(primarySegs)
+                                if (primary.task != null) {
+                                    primary
+                                } else if (fallbackSegs != null) {
+                                    resolvePathCandidate(fallbackSegs)
+                                } else {
+                                    primary
+                                }
+                            }
+                        }.awaitAll()
+                    }
+                    for (res in waveResults) {
+                        val task = res.task
+                        if (task != null) {
+                            resolvedPathCount++
+                            if (res.partialLeafFallback) partialLeafFallbackCount++
+                            if (visitedRemoteFolders.add(task.remoteFolderId)) {
+                                queue.addLast(task)
+                            }
+                        } else {
+                            unresolvedPathCount++
+                        }
+                    }
+                    pathIdx = waveEnd
+                    if (pathList.size > 1) {
+                        onProgress(
+                            SyncProgress(
+                                foldersScanned = 0,
+                                filesScanned = 0,
+                                addedFolders = 0,
+                                addedFiles = 0,
+                                skippedFiles = 0,
+                                currentFolderName = "$pathIdx / ${pathList.size}",
+                                phaseLabel = "resolve_paths",
+                            ),
+                        )
+                    }
+                    if (resolvedPathCount == 0 && unresolvedPathCount >= DEAD_FORMAT_ABORT_THRESHOLD) {
+                        abortedDeadFormat = true
+                        unresolvedPathCount += (pathList.size - pathIdx)
+                        break
                     }
                 }
 
@@ -633,26 +765,13 @@ object VaultShareIncrementalSync {
                     }
                 }
 
-                // Privacy-safe structural diagnostic sample (never logs raw names or paths).
-                val sampleDiag = collectedRecords.firstOrNull()?.let { rec ->
-                    val segs = normalizeUpdateFolderPath(rec.folderPath, rec.folderName)
-                    val firstSeg = segs.firstOrNull().orEmpty()
-                    val lastSeg = segs.lastOrNull().orEmpty()
-                    val fids = parseUpdateFileIds(rec.fileIds)
-                    "recType=${rec.recordType},fpLen=${rec.folderPath.length},fnLen=${rec.folderName.length}," +
-                        "hasSlash=${'/' in rec.folderPath},hasGt=${'>' in rec.folderPath},hasJson=${'[' in rec.folderPath}," +
-                        "segs=${segs.size},firstIdLike=${looksLikePikPakId(firstSeg)},lastIdLike=${looksLikePikPakId(lastSeg)}," +
-                        "fids=${fids.size},fid0IdLike=${looksLikePikPakId(fids.firstOrNull().orEmpty())}," +
-                        "hasUpdatedAt=${rec.updatedAt.isNotBlank()}"
-                } ?: "none"
-
                 fastPathUnresolvedCount = unresolvedPathCount
                 PikoLog.i(
                     TAG,
                     "Fast-update plan: share=${maskShareId(cleanShareId)}, records=$serverUpdatesChecked, skippedOldByTime=$skippedOldByTime, " +
-                        "uniquePaths=${uniquePathVariants.size}, resolvedPaths=$resolvedPathCount (partialLeaf=$partialLeafFallbackCount), " +
+                        "uniquePaths=${uniquePathVariants.size}, resolvedPaths=$resolvedPathCount (partialLeaf=$partialLeafFallbackCount, abortedDead=$abortedDeadFormat), " +
                         "unresolvedPaths=$unresolvedPathCount, newIds=${info.newIds.size}, seededFolders=${queue.size}, " +
-                        "cursor=$lastCursor, maxAutoId=$highestUpdateAutoId, feedErr=$feedError, sample=[$sampleDiag]",
+                        "cursor=$lastCursor, maxAutoId=$highestUpdateAutoId, feedErr=$feedError",
                 )
 
                 // Only advance cursor if we genuinely synced (either caught up with 0 new records, or resolved >=1 folder!).
@@ -697,7 +816,6 @@ object VaultShareIncrementalSync {
             }
 
             val canonicalSource = sourceUrl.trim().ifBlank { "https://mypikpak.com/s/$cleanShareId" }
-            val effectiveConcurrency = concurrency.coerceIn(1, MAX_CONCURRENCY)
             val pendingOps = ArrayList<VaultOp>(MAX_OPS_PER_BATCH)
             val touchedFolders = LinkedHashSet<String>()
             var timestamp = nowMs()
@@ -769,8 +887,8 @@ object VaultShareIncrementalSync {
 
             suspend fun fetchTaskEntries(task: RemoteFolderTask): Pair<RemoteFolderTask, List<FileStat>> {
                 currentCoroutineContext().ensureActive()
-                val cached = remoteListingCache[task.remoteFolderId]
-                if (cached != null) return task to cached
+                val cached = remoteListingCacheMutex.withLock { remoteListingCache[task.remoteFolderId] }
+                if (cached != null) return task to cached.await()
                 val collected = ArrayList<FileStat>()
                 var nextToken = ""
                 var firstPage = true
@@ -975,10 +1093,26 @@ object VaultShareIncrementalSync {
         return segs
     }
 
-    private fun parseIsoMillis(raw: String): Long? {
+    internal fun parseTimestampMillis(raw: String): Long? {
         val s = raw.trim()
         if (s.isEmpty()) return null
-        return runCatching { Instant.parse(s).toEpochMilliseconds() }.getOrNull()
+        if (s.all { it in '0'..'9' }) {
+            val numeric = s.toLongOrNull() ?: return null
+            return when {
+                s.length <= 10 -> numeric * 1000L
+                s.length <= 13 -> numeric
+                else -> numeric / 1000L
+            }
+        }
+        runCatching { Instant.parse(s).toEpochMilliseconds() }.getOrNull()?.let { return it }
+        // Handle "YYYY-MM-DD HH:MM:SS" (space separator / missing Z).
+        val normalized = buildString {
+            append(s.replace(' ', 'T'))
+            if (!s.endsWith("Z", ignoreCase = true) && !s.contains('+') && s.indexOf('-', startIndex = 10) < 0) {
+                append('Z')
+            }
+        }
+        return runCatching { Instant.parse(normalized).toEpochMilliseconds() }.getOrNull()
     }
 
     private fun looksLikePikPakId(seg: String): Boolean =

@@ -1221,6 +1221,92 @@ class VaultOpsSyncResilienceAndScaleTest {
             assertEquals(1, scoped.foldersScanned)
             assertTrue("rDir7" in listedFolderIds && "rDir8" !in listedFolderIds)
 
+            // 4. Verify timestamp parser covers ISO, space-separated, and Unix epoch seconds/millis.
+            assertEquals(1735392000000L, VaultShareIncrementalSync.parseTimestampMillis("1735392000"))
+            assertEquals(1735392000123L, VaultShareIncrementalSync.parseTimestampMillis("1735392000123"))
+            assertNotNull(VaultShareIncrementalSync.parseTimestampMillis("2026-12-28 12:34:56"))
+            assertNotNull(VaultShareIncrementalSync.parseTimestampMillis("2026-12-28T12:34:56Z"))
+
+            // 5. Verify discoverShareSources returns latestLocalCreatedAtMs and dead-format breaker aborts early.
+            val discovered = VaultShareIncrementalSync.discoverShareSources(ledger, "vdir:fShare")
+            assertEquals(1, discovered.size)
+            assertTrue((discovered[0].latestLocalCreatedAtMs ?: 0L) > 0L)
+
+            val deadShareId = "DeadPrefixShare99"
+            var deadRootListCalls = 0
+            val deadSource = object : dev.piko.shared.state.ShareTreeDataSource {
+                override suspend fun shareInfo(shareId: String, passCode: String): Result<ShareInfo> =
+                    Result.success(
+                        ShareInfo(
+                            shareStatus = ShareStatus.OK,
+                            passCodeToken = "tok",
+                            title = "DeadShare",
+                            fileNum = "1",
+                            files = listOf(FileStat(kind = FileKind.FOLDER, id = "rRoot", parentId = "", name = "RealFolder")),
+                            nextPageToken = "",
+                            isFollow = true,
+                        ),
+                    )
+
+                override suspend fun shareFolderPage(
+                    shareId: String,
+                    passCodeToken: String,
+                    parentId: String,
+                    pageToken: String,
+                ): Result<ShareFolderPage> {
+                    deadRootListCalls++
+                    return Result.success(ShareFolderPage(files = emptyList(), nextPageToken = ""))
+                }
+
+                override suspend fun shareUpdatesForShare(
+                    shareId: String,
+                    pageToken: String,
+                    pageSize: Int,
+                ): Result<ShareUpdateListPage> = Result.success(
+                    ShareUpdateListPage(
+                        code = 0,
+                        records = (1..100).map { i ->
+                            ShareUpdateRecord(
+                                autoId = 1000L + i,
+                                shareId = shareId,
+                                shareTitle = "DeadShare",
+                                folderPath = "/UnrelatedOwnerPrefix/MissingDir_$i",
+                                folderName = "MissingDir_$i",
+                            )
+                        },
+                        nextPageToken = "",
+                    ),
+                )
+
+                override suspend fun restoreFromShare(
+                    shareId: String,
+                    passCodeToken: String,
+                    fileIds: List<String>,
+                    toParentId: String,
+                    ancestorIds: List<String>,
+                ): Result<Unit> = Result.success(Unit)
+
+                override suspend fun createFolder(parentId: String, name: String): Result<String> =
+                    Result.success("stub-$name")
+            }
+            val sharedSkeleton = VaultShareIncrementalSync.preloadFolderSkeleton(ledger, "vdir:fShare")
+            val deadOutcome = VaultShareIncrementalSync.syncShareIntoFolder(
+                ledger = ledger,
+                account = acct,
+                dataSource = deadSource,
+                targetFolderId = "vdir:fShare",
+                targetFolderName = "BigShare",
+                shareId = deadShareId,
+                mode = VaultShareIncrementalSync.SyncMode.FAST_UPDATES,
+                fallbackToFullScanIfNoFeed = false,
+                preloadedFolderSkeleton = sharedSkeleton,
+                preloadedLatestFileCreatedAtMs = null,
+                usePreloadedLatestFileCreatedAt = true,
+            ).getOrThrow()
+            assertEquals(0, deadOutcome.foldersScanned)
+            assertEquals(100, deadOutcome.fastPathUnresolvedCount)
+            assertTrue(deadRootListCalls <= 2, "Dead-format circuit breaker should avoid extra API calls (got $deadRootListCalls)")
+
             repo.durableStore?.close()
         } finally {
             workDir.deleteRecursively()

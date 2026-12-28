@@ -1080,6 +1080,57 @@ class AccountVaultLedger(
         }.getOrDefault(emptyList<FolderLightRow>() to emptySet())
     }
 
+    internal data class SourceAggregateRow(
+        val source: String,
+        val count: Int,
+        val latestCreatedAt: Long,
+    )
+
+    /**
+     * Single-pass aggregate of `(source, count, MAX(created_at))` across all active reference files
+     * under [parentFolderId], avoiding per-share `LIKE` full-table scans when discovering or batch-syncing
+     * multiple share links.
+     */
+    internal fun readSubtreeSourceStats(parentFolderId: String): List<SourceAggregateRow> {
+        val db = activeDbOrNull() ?: return emptyList()
+        return runCatching {
+            db.readTransaction {
+                val (_, scopeFolderIds) = loadSubtreeFoldersSingleQueryInDb(db, parentFolderId)
+                if (scopeFolderIds.isEmpty()) return@readTransaction emptyList<SourceAggregateRow>()
+                val counts = LinkedHashMap<String, Int>()
+                val latestBySource = HashMap<String, Long>()
+                db.query(
+                    """
+                    SELECT parent_ref, COALESCE(source, ''), COUNT(*), MAX(created_at)
+                    FROM vault_nodes
+                    WHERE deleted_at IS NULL AND kind = 'FILE' AND restored_file_id IS NULL
+                    GROUP BY parent_ref, COALESCE(source, '')
+                    """.trimIndent(),
+                ).use { cursor ->
+                    while (cursor.next()) {
+                        val pRef = cursor.string(0) ?: continue
+                        if (fromParentRef(pRef) !in scopeFolderIds) continue
+                        val src = cursor.string(1).orEmpty()
+                        val cnt = (cursor.long(2) ?: 0L).toInt()
+                        val maxTs = cursor.long(3) ?: 0L
+                        if (cnt > 0) {
+                            counts[src] = (counts[src] ?: 0) + cnt
+                            val prev = latestBySource[src] ?: 0L
+                            if (maxTs > prev) latestBySource[src] = maxTs
+                        }
+                    }
+                }
+                counts.entries.map { (src, cnt) ->
+                    SourceAggregateRow(
+                        source = src,
+                        count = cnt,
+                        latestCreatedAt = latestBySource[src] ?: 0L,
+                    )
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
     internal data class ActiveFileKeyRow(
         val name: String,
         val size: Long,
