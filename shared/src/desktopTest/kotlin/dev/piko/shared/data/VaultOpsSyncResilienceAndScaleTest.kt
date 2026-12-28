@@ -1307,6 +1307,109 @@ class VaultOpsSyncResilienceAndScaleTest {
             assertEquals(100, deadOutcome.fastPathUnresolvedCount)
             assertTrue(deadRootListCalls <= 2, "Dead-format circuit breaker should avoid extra API calls (got $deadRootListCalls)")
 
+            // 6. Verify real PikPak ID-path format ("/<rootId>/<dirId>" + display folderName + empty record
+            //    timestamps) resolves with 0 extra folder listings during resolution and prunes old unchanged
+            //    historical folders on first run via FileStat.modifiedTime while keeping recent & brand-new folders!
+            val idShareId = "IdPathRealShare77"
+            val idRoot = "VN1234567890abcdef12345678"
+            val idOldDir = "VN1111111111aaaaaa11111111"
+            val idRecentDir = "VN2222222222bbbbbb22222222"
+            val idBrandNewDir = "VN3333333333cccccc33333333"
+            // Seed local existing folders (OldDir + RecentDir) with createdAt = 2026-12-20T00:00:00Z
+            val localSaveMs = kotlin.time.Instant.parse("2026-12-20T00:00:00Z").toEpochMilliseconds()
+            ledger.applyLocalOps(
+                acct,
+                listOf(
+                    VaultOp.UpsertFolder("fOld", "vdir:fShare", "OldDir", localSaveMs),
+                    VaultOp.UpsertFile("flOld", "vdir:fOld", "old.mp4", 100L, "GCID_OLD_1", "https://mypikpak.com/s/$idShareId", createdAt = localSaveMs),
+                    VaultOp.UpsertFolder("fRec", "vdir:fShare", "RecentDir", localSaveMs),
+                    VaultOp.UpsertFile("flRec", "vdir:fRec", "rec_old.mp4", 100L, "GCID_REC_OLD", "https://mypikpak.com/s/$idShareId", createdAt = localSaveMs),
+                ),
+                nowMs = localSaveMs,
+            ).getOrThrow()
+
+            val idListed = Collections.synchronizedList(mutableListOf<String>())
+            val idSource = object : dev.piko.shared.state.ShareTreeDataSource {
+                override suspend fun shareInfo(shareId: String, passCode: String): Result<ShareInfo> =
+                    Result.success(
+                        ShareInfo(
+                            shareStatus = ShareStatus.OK,
+                            passCodeToken = "tok",
+                            title = "BigShare",
+                            fileNum = "1",
+                            files = listOf(FileStat(kind = FileKind.FOLDER, id = idRoot, parentId = "", name = "BigShare")),
+                            nextPageToken = "",
+                            isFollow = true,
+                        ),
+                    )
+
+                override suspend fun shareFolderPage(
+                    shareId: String,
+                    passCodeToken: String,
+                    parentId: String,
+                    pageToken: String,
+                ): Result<ShareFolderPage> {
+                    idListed += parentId
+                    val files = when (parentId) {
+                        idRoot -> listOf(
+                            FileStat(kind = FileKind.FOLDER, id = idOldDir, parentId = idRoot, name = "OldDir", modifiedTime = "2026-11-01T00:00:00Z"),
+                            FileStat(kind = FileKind.FOLDER, id = idRecentDir, parentId = idRoot, name = "RecentDir", modifiedTime = "2026-12-27T00:00:00Z"),
+                            FileStat(kind = FileKind.FOLDER, id = idBrandNewDir, parentId = idRoot, name = "BrandNewDir", modifiedTime = "2026-10-01T00:00:00Z"),
+                        )
+                        idRecentDir -> listOf(
+                            FileStat(kind = FileKind.FILE, id = "fRecNew", parentId = idRecentDir, name = "rec_new.mp4", size = "500", hash = "GCID_REC_NEW"),
+                        )
+                        idBrandNewDir -> listOf(
+                            FileStat(kind = FileKind.FILE, id = "fBrandNew", parentId = idBrandNewDir, name = "brand_new.mp4", size = "600", hash = "GCID_BRAND_NEW"),
+                        )
+                        else -> emptyList()
+                    }
+                    return Result.success(ShareFolderPage(files = files, nextPageToken = ""))
+                }
+
+                override suspend fun shareUpdatesForShare(
+                    shareId: String,
+                    pageToken: String,
+                    pageSize: Int,
+                ): Result<ShareUpdateListPage> = Result.success(
+                    ShareUpdateListPage(
+                        code = 0,
+                        records = listOf(
+                            ShareUpdateRecord(autoId = 9003L, shareId = shareId, folderPath = "/$idRoot/$idBrandNewDir", folderName = "BrandNewDir display title"),
+                            ShareUpdateRecord(autoId = 9002L, shareId = shareId, folderPath = "/$idRoot/$idRecentDir", folderName = "RecentDir display title"),
+                            ShareUpdateRecord(autoId = 9001L, shareId = shareId, folderPath = "/$idRoot/$idOldDir", folderName = "OldDir display title"),
+                        ),
+                        nextPageToken = "",
+                    ),
+                )
+
+                override suspend fun restoreFromShare(
+                    shareId: String,
+                    passCodeToken: String,
+                    fileIds: List<String>,
+                    toParentId: String,
+                    ancestorIds: List<String>,
+                ): Result<Unit> = Result.success(Unit)
+
+                override suspend fun createFolder(parentId: String, name: String): Result<String> =
+                    Result.success("stub-$name")
+            }
+
+            val idOutcome = VaultShareIncrementalSync.syncShareIntoFolder(
+                ledger = ledger,
+                account = acct,
+                dataSource = idSource,
+                targetFolderId = "vdir:fShare",
+                targetFolderName = "BigShare",
+                shareId = idShareId,
+                mode = VaultShareIncrementalSync.SyncMode.FAST_UPDATES,
+                fallbackToFullScanIfNoFeed = false,
+            ).getOrThrow()
+            assertEquals(2, idOutcome.addedFiles, "Should add files from recent + brand-new folders")
+            assertEquals(2, idOutcome.foldersScanned, "Should scan ONLY recent + brand-new folders, skipping old unchanged folder")
+            assertTrue(idOldDir !in idListed, "Old unchanged folder should NOT be listed (got $idListed)")
+            assertEquals(1, idListed.count { it == idRecentDir }, "Recent folder should be listed once (not twice during path resolution)")
+
             repo.durableStore?.close()
         } finally {
             workDir.deleteRecursively()

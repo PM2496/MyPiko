@@ -340,9 +340,52 @@ object VaultShareIncrementalSync {
                 ledger.loadSubtreeFolderSkeleton(targetFolderId)
             }
             val childFolderByParentAndName = HashMap<String, HashMap<String, String>>()
+            val folderIdsByName = HashMap<String, MutableList<String>>()
+            val folderNameByVirtualId = HashMap<String, String>()
+            val parentByVirtualId = HashMap<String, String>()
             for (f in folders) {
+                val vId = VirtualVaultLocation.of(f.nodeId)
                 childFolderByParentAndName
-                    .getOrPut(f.parentFolderId) { HashMap() }[f.name] = VirtualVaultLocation.of(f.nodeId)
+                    .getOrPut(f.parentFolderId) { HashMap() }[f.name] = vId
+                folderIdsByName.getOrPut(f.name) { ArrayList(1) }.add(vId)
+                folderNameByVirtualId[vId] = f.name
+                parentByVirtualId[vId] = f.parentFolderId
+            }
+
+            /**
+             * Resolves a remote relative path against the local vault tree under [targetFolderId].
+             * Handles exact matches, single-root flattened layouts, and reorganized subtrees (e.g.
+             * after "Group by source link") so updates land in existing folders and avoid duplicate
+             * folder creation or unnecessary recursive subfolder crawls.
+             */
+            fun resolveExistingLocalDest(relativePath: List<String>): String? {
+                if (relativePath.isEmpty()) return targetFolderId
+                var exact: String? = targetFolderId
+                for (segment in relativePath) {
+                    exact = exact?.let { childFolderByParentAndName[it]?.get(segment) }
+                }
+                if (exact != null) return exact
+
+                if (relativePath.size >= 2) {
+                    var droppedFirst: String? = targetFolderId
+                    for (i in 1 until relativePath.size) {
+                        droppedFirst = droppedFirst?.let { childFolderByParentAndName[it]?.get(relativePath[i]) }
+                    }
+                    if (droppedFirst != null) return droppedFirst
+                }
+
+                val leafName = relativePath.last()
+                val candidates = folderIdsByName[leafName] ?: return null
+                if (relativePath.size >= 2) {
+                    val parentName = relativePath[relativePath.size - 2]
+                    val parentMatched = candidates.filter { candId ->
+                        val pId = parentByVirtualId[candId]
+                        pId != null && folderNameByVirtualId[pId] == parentName
+                    }
+                    if (parentMatched.size == 1) return parentMatched[0]
+                }
+                if (candidates.size == 1) return candidates[0]
+                return null
             }
 
             // 3. Load all root pages for single-root alignment and path resolution.
@@ -514,13 +557,17 @@ object VaultShareIncrementalSync {
                     parseUpdateFileIds(rec.fileIds).forEach(changedNodeIds::add)
                 }
 
-                // Extract unique normalized candidate paths from update records (handling full path,
-                // parent-path + leaf folderName, ID paths, JSON arrays, and '>' / '/' separators).
+                // Extract unique normalized candidate paths from update records.
+                // Note: PikPak's review/all commonly returns `folderPath = "/<rootId>/<targetFolderId>"`
+                // while `folderName` is the display name of `<targetFolderId>` itself (NOT a child folder!).
+                // When `base` ends with a PikPak ID, resolve `base` directly without appending `folderName`
+                // so we avoid wasting an extra API listing on every single target folder during resolution.
                 val uniquePathVariants = LinkedHashSet<Pair<List<String>, List<String>?>>()
                 for (rec in collectedRecords) {
                     val base = normalizeUpdateFolderPath(rec.folderPath, rec.folderName)
                     val cleanName = rec.folderName.trim()
-                    val withLeaf = if (cleanName.isNotEmpty() && base.isNotEmpty() && base.last() != cleanName) {
+                    val baseEndsWithId = base.isNotEmpty() && looksLikePikPakId(base.last())
+                    val withLeaf = if (!baseEndsWithId && cleanName.isNotEmpty() && base.isNotEmpty() && base.last() != cleanName) {
                         base + cleanName
                     } else {
                         null
@@ -575,6 +622,7 @@ object VaultShareIncrementalSync {
                 data class PathResolveResult(
                     val task: RemoteFolderTask?,
                     val partialLeafFallback: Boolean = false,
+                    val modifiedTimeMs: Long? = null,
                 )
 
                 suspend fun resolvePathCandidate(segments: List<String>): PathResolveResult {
@@ -586,6 +634,7 @@ object VaultShareIncrementalSync {
                                 displayName = shareTitle,
                                 pruneUnchangedSubfolders = true,
                             ),
+                            modifiedTimeMs = singleRootFolder?.modifiedTime?.let(::parseTimestampMillis),
                         )
                     }
 
@@ -617,6 +666,7 @@ object VaultShareIncrementalSync {
                     for ((startRemoteId, relAndRemaining) in candidateStarts) {
                         val (startRel, remaining) = relAndRemaining
                         var curRemoteId = startRemoteId
+                        var lastMatchedStat: FileStat? = if (startRemoteId == singleRootFolder?.id) singleRootFolder else null
                         val curRel = ArrayList(startRel)
                         var matchedSteps = 0
                         var fullMatch = true
@@ -629,6 +679,7 @@ object VaultShareIncrementalSync {
                             }
                             if (nextFolder != null) {
                                 curRemoteId = nextFolder.id
+                                lastMatchedStat = nextFolder
                                 if (!(stripSingleRoot && startRemoteId == "" && curRel.isEmpty() && nextFolder.id == singleRootFolder?.id)) {
                                     curRel += nextFolder.name
                                 }
@@ -655,6 +706,7 @@ object VaultShareIncrementalSync {
                                     pruneUnchangedSubfolders = true,
                                 ),
                                 partialLeafFallback = partialLeaf,
+                                modifiedTimeMs = lastMatchedStat?.modifiedTime?.let(::parseTimestampMillis),
                             )
                         }
                     }
@@ -664,6 +716,8 @@ object VaultShareIncrementalSync {
                 var resolvedPathCount = 0
                 var unresolvedPathCount = 0
                 var partialLeafFallbackCount = 0
+                var skippedOldByFolderMod = 0
+                var matchedLocalFolderCount = 0
                 var abortedDeadFormat = false
 
                 // Resolve update paths concurrently in bounded waves with live UI progress and
@@ -694,7 +748,20 @@ object VaultShareIncrementalSync {
                         if (task != null) {
                             resolvedPathCount++
                             if (res.partialLeafFallback) partialLeafFallbackCount++
-                            if (visitedRemoteFolders.add(task.remoteFolderId)) {
+                            val localDest = resolveExistingLocalDest(task.relativePath)
+                            if (localDest != null) matchedLocalFolderCount++
+                            // On first run (no cursor yet), PikPak's review/all returns empty record timestamps
+                            // and hundreds of historical records. Skip already-saved folders whose remote
+                            // `modifiedTime` is strictly older than (latestLocalCreatedAt - 24h) and not in newIds.
+                            val isUnchangedHistoricalFolder = lastCursor == null &&
+                                firstRunCutoffMs != null &&
+                                localDest != null &&
+                                task.remoteFolderId !in info.newIds &&
+                                res.modifiedTimeMs != null &&
+                                res.modifiedTimeMs < firstRunCutoffMs
+                            if (isUnchangedHistoricalFolder) {
+                                skippedOldByFolderMod++
+                            } else if (visitedRemoteFolders.add(task.remoteFolderId)) {
                                 queue.addLast(task)
                             }
                         } else {
@@ -769,22 +836,25 @@ object VaultShareIncrementalSync {
                 PikoLog.i(
                     TAG,
                     "Fast-update plan: share=${maskShareId(cleanShareId)}, records=$serverUpdatesChecked, skippedOldByTime=$skippedOldByTime, " +
+                        "skippedOldMod=$skippedOldByFolderMod, matchedLocal=$matchedLocalFolderCount/$resolvedPathCount, " +
                         "uniquePaths=${uniquePathVariants.size}, resolvedPaths=$resolvedPathCount (partialLeaf=$partialLeafFallbackCount, abortedDead=$abortedDeadFormat), " +
                         "unresolvedPaths=$unresolvedPathCount, newIds=${info.newIds.size}, seededFolders=${queue.size}, " +
                         "cursor=$lastCursor, maxAutoId=$highestUpdateAutoId, feedErr=$feedError",
                 )
 
-                // Only advance cursor if we genuinely synced (either caught up with 0 new records, or resolved >=1 folder!).
+                // Only advance cursor if we genuinely synced (either caught up with 0 new records, pruned
+                // old unchanged historical folders on first run, or resolved >=1 folder!).
                 allowSaveCursor = highestUpdateAutoId > 0L &&
-                    (queue.isNotEmpty() || (collectedRecords.isEmpty() && (lastCursor != null || skippedOldByTime > 0)))
+                    (queue.isNotEmpty() || skippedOldByFolderMod > 0 || (collectedRecords.isEmpty() && (lastCursor != null || skippedOldByTime > 0)))
 
-                if (collectedRecords.isNotEmpty() && queue.isEmpty()) {
+                if (collectedRecords.isNotEmpty() && queue.isEmpty() && skippedOldByFolderMod == 0) {
                     // Server returned update records, but NONE resolved -> mark fast feed unresolved so UI never lies!
                     serverUpdatesAvailable = false
                 }
 
                 val shouldFallback = when {
                     queue.isNotEmpty() -> false
+                    skippedOldByFolderMod > 0 -> false
                     feedCallSucceeded && collectedRecords.isEmpty() && !hasNewIds && (lastCursor != null || skippedOldByTime > 0) -> false
                     else -> fallbackToFullScanIfNoFeed
                 }
@@ -945,82 +1015,99 @@ object VaultShareIncrementalSync {
 
                         for ((task, entries) in fetchedWave) {
                             foldersScanned++
-                            var existingLocalDest: String? = targetFolderId
-                            for (segment in task.relativePath) {
-                                existingLocalDest = existingLocalDest?.let { childFolderByParentAndName[it]?.get(segment) }
-                            }
+                            var existingLocalDest = resolveExistingLocalDest(task.relativePath)
                             if (existingLocalDest != null) {
                                 ensureLocalFolderDedupLoaded(existingLocalDest)
                             }
 
+                            var skippedInThisFolder = 0
+                            val childFolders = ArrayList<FileStat>()
                             for (stat in entries) {
                                 if (stat.isFolder) {
-                                    val shouldDescend = if (!task.pruneUnchangedSubfolders) {
-                                        true
-                                    } else {
-                                        // In fast-update mode, descend only into explicitly marked changed folders
-                                        // or brand-new folders that do not exist locally yet!
-                                        val existsLocally = existingLocalDest?.let {
-                                            childFolderByParentAndName[it]?.containsKey(stat.name) == true
-                                        } == true
-                                        (stat.id in changedNodeIds) || !existsLocally
+                                    childFolders += stat
+                                    continue
+                                }
+                                filesScanned++
+                                val gcid = stat.hash.trim()
+                                if (gcid.isEmpty()) {
+                                    skippedFiles++
+                                    skippedInThisFolder++
+                                    continue
+                                }
+                                val gcidFp = fingerprint128("${gcid.uppercase()}:${stat.sizeBytes}")
+                                if (gcidSizeSet.contains(gcidFp)) {
+                                    skippedFiles++
+                                    skippedInThisFolder++
+                                    continue
+                                }
+                                if (existingLocalDest != null) {
+                                    val pathFp = fingerprint128("$existingLocalDest\u0000${stat.name}\u0000${stat.sizeBytes}")
+                                    if (folderNameSizeSet.contains(pathFp)) {
+                                        skippedFiles++
+                                        skippedInThisFolder++
+                                        continue
                                     }
-                                    if (shouldDescend && visitedRemoteFolders.add(stat.id)) {
-                                        val isBrandNewSubfolder = existingLocalDest == null ||
-                                            childFolderByParentAndName[existingLocalDest]?.containsKey(stat.name) != true
-                                        queue.addLast(
-                                            RemoteFolderTask(
-                                                remoteFolderId = stat.id,
-                                                relativePath = task.relativePath + stat.name,
-                                                displayName = stat.name,
-                                                // Once inside a brand-new folder, scan its entire new subtree!
-                                                pruneUnchangedSubfolders = task.pruneUnchangedSubfolders && !isBrandNewSubfolder,
-                                            ),
-                                        )
+                                }
+
+                                val destFolderId = existingLocalDest ?: ensureLocalFolderPath(task.relativePath).also {
+                                    existingLocalDest = it
+                                    val leafName = task.relativePath.lastOrNull()
+                                    if (leafName != null) {
+                                        folderIdsByName.getOrPut(leafName) { ArrayList(1) }.add(it)
+                                        folderNameByVirtualId[it] = leafName
                                     }
+                                }
+                                val meta = VaultMediaMeta.fromFileStat(stat).takeUnless { it.isEmpty }
+                                val createdAt = timestamp++
+                                pendingOps += VaultOp.UpsertFile(
+                                    nodeId = PikoDurableStore.randomHexId(8),
+                                    parentFolderId = destFolderId,
+                                    name = stat.name,
+                                    size = stat.sizeBytes,
+                                    gcid = gcid,
+                                    source = canonicalSource,
+                                    meta = meta,
+                                    createdAt = createdAt,
+                                )
+                                gcidSizeSet.add(gcidFp)
+                                folderNameSizeSet.add(fingerprint128("$destFolderId\u0000${stat.name}\u0000${stat.sizeBytes}"))
+                                addedFiles++
+
+                                if (pendingOps.size >= MAX_OPS_PER_BATCH) {
+                                    flushPendingOps()
+                                    reportProgress(task.displayName)
+                                }
+                            }
+
+                            for (stat in childFolders) {
+                                val existsUnderParent = existingLocalDest?.let {
+                                    childFolderByParentAndName[it]?.containsKey(stat.name) == true
+                                } == true
+                                val existsAnywhereInScope = stat.name in folderIdsByName
+                                val shouldDescend = if (!task.pruneUnchangedSubfolders) {
+                                    true
+                                } else if (stat.id in changedNodeIds) {
+                                    true
+                                } else if (existingLocalDest != null) {
+                                    // Parent matched locally -> only descend into genuinely new child subfolders!
+                                    !existsUnderParent
                                 } else {
-                                    filesScanned++
-                                    val gcid = stat.hash.trim()
-                                    if (gcid.isEmpty()) {
-                                        skippedFiles++
-                                        continue
-                                    }
-                                    val gcidFp = fingerprint128("${gcid.uppercase()}:${stat.sizeBytes}")
-                                    if (gcidSizeSet.contains(gcidFp)) {
-                                        skippedFiles++
-                                        continue
-                                    }
-                                    if (existingLocalDest != null) {
-                                        val pathFp = fingerprint128("$existingLocalDest\u0000${stat.name}\u0000${stat.sizeBytes}")
-                                        if (folderNameSizeSet.contains(pathFp)) {
-                                            skippedFiles++
-                                            continue
-                                        }
-                                    }
-
-                                    val destFolderId = existingLocalDest ?: ensureLocalFolderPath(task.relativePath).also {
-                                        existingLocalDest = it
-                                    }
-                                    val meta = VaultMediaMeta.fromFileStat(stat).takeUnless { it.isEmpty }
-                                    val createdAt = timestamp++
-                                    pendingOps += VaultOp.UpsertFile(
-                                        nodeId = PikoDurableStore.randomHexId(8),
-                                        parentFolderId = destFolderId,
-                                        name = stat.name,
-                                        size = stat.sizeBytes,
-                                        gcid = gcid,
-                                        source = canonicalSource,
-                                        meta = meta,
-                                        createdAt = createdAt,
+                                    // Parent path did not match locally -> do NOT explode into historical subtrees
+                                    // of an already-saved folder; only descend into genuinely new folders!
+                                    skippedInThisFolder == 0 && !existsAnywhereInScope
+                                }
+                                if (shouldDescend && visitedRemoteFolders.add(stat.id)) {
+                                    val isBrandNewSubfolder = !existsUnderParent &&
+                                        (existingLocalDest != null || (skippedInThisFolder == 0 && !existsAnywhereInScope))
+                                    queue.addLast(
+                                        RemoteFolderTask(
+                                            remoteFolderId = stat.id,
+                                            relativePath = task.relativePath + stat.name,
+                                            displayName = stat.name,
+                                            // Once inside a brand-new folder, scan its entire new subtree!
+                                            pruneUnchangedSubfolders = task.pruneUnchangedSubfolders && !isBrandNewSubfolder,
+                                        ),
                                     )
-                                    gcidSizeSet.add(gcidFp)
-                                    folderNameSizeSet.add(fingerprint128("$destFolderId\u0000${stat.name}\u0000${stat.sizeBytes}"))
-                                    addedFiles++
-
-                                    if (pendingOps.size >= MAX_OPS_PER_BATCH) {
-                                        flushPendingOps()
-                                        reportProgress(task.displayName)
-                                    }
                                 }
                             }
                             reportProgress(task.displayName)
