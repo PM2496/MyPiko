@@ -348,6 +348,7 @@ internal fun DriveScreenContent(
         onRevealLocalInFileManager = events.onRevealLocalInFileManager,
         onUnmountLocal = events.onUnmountLocalFolder,
         onFolderStructure = events.onRequestFolderStructure,
+        onGroupVaultBySource = events.onRequestGroupVaultBySource,
     )
 
     val (callbacks, itemActions) = rememberDriveItemCallbacks(
@@ -830,6 +831,15 @@ internal fun DriveScreenContent(
                                 onSelectAll = ::selectAllDisplayed,
                                 onLibraryConfirm = events.onRequestLibraryConfirm,
                                 onShowFolderProperties = ::showFolderProperties,
+                                onGroupCurrentFolderBySource = if (
+                                    state.libraryView == null && state.archiveView == null &&
+                                    (dev.piko.shared.data.VirtualVaultLocation.isVirtualFolder(activeFolderId) ||
+                                        activeFolderId in (driveRepo.vaultLedger?.projection?.value?.realFoldersWithVault.orEmpty()))
+                                ) {
+                                    { events.onRequestGroupVaultBySource(activeFolderId, activeFolder.localizedName) }
+                                } else {
+                                    null
+                                },
                             )
                         },
                         onSelectViewMode = events.onSelectViewMode,

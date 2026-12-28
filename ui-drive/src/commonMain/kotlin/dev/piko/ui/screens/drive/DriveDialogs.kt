@@ -100,6 +100,7 @@ internal fun DriveDialogHost(
     onBatchRenameFinished: (String) -> Unit,
     onFolderStructureAvailability: (List<FileStat>) -> String?,
     onFolderStructureFinished: (String) -> Unit,
+    onGroupVaultBySourceFinished: (String) -> Unit,
     onShareCopied: () -> Unit,
     onConfirmMove: (ids: List<String>, targetId: String, targetName: String) -> Boolean,
     onConfirmCopy: (ids: List<String>, targetId: String, targetName: String) -> Boolean,
@@ -247,6 +248,14 @@ internal fun DriveDialogHost(
                 availabilityCheck = { onFolderStructureAvailability(dialog.folders) },
                 onDismiss = onDismiss,
                 onFinished = onFolderStructureFinished,
+            )
+        }
+        is DriveDialog.GroupVaultBySource -> {
+            GroupVaultBySourceDialog(
+                folderId = dialog.folderId,
+                folderName = dialog.folderName,
+                onDismiss = onDismiss,
+                onFinished = onGroupVaultBySourceFinished,
             )
         }
     }

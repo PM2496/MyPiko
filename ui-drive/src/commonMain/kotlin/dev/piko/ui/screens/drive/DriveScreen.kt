@@ -183,6 +183,7 @@ internal class DriveViewEvents(
     val onRevealLocalInFileManager: (String) -> Unit,
     val onUnmountLocalFolder: (String) -> Unit,
     val onRequestFolderStructure: (List<FileStat>, FolderStructureMode) -> Unit,
+    val onRequestGroupVaultBySource: (folderId: String, folderName: String) -> Unit,
 )
 
 @Stable
@@ -661,6 +662,7 @@ fun DriveScreen(
         onRevealLocalInFileManager = viewModel::revealLocalInFileManager,
         onUnmountLocalFolder = viewModel::unmountLocalFolder,
         onRequestFolderStructure = { folders, mode -> viewModel.requestFolderStructure(activeFolderId, folders, mode) },
+        onRequestGroupVaultBySource = viewModel::requestGroupVaultBySource,
     )
 
     DriveScreenContent(
@@ -685,6 +687,7 @@ fun DriveScreen(
         onBatchRenameFinished = viewModel::onBatchRenameFinished,
         onFolderStructureAvailability = { folders -> viewModel.folderStructureBlockReason(activeFolderId, folders) },
         onFolderStructureFinished = viewModel::onFolderStructureFinished,
+        onGroupVaultBySourceFinished = viewModel::onGroupVaultBySourceFinished,
         onShareCopied = viewModel::onShareCopied,
         onConfirmMove = viewModel::confirmMove,
         onConfirmCopy = viewModel::confirmCopy,

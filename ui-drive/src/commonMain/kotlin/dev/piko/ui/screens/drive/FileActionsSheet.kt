@@ -173,6 +173,7 @@ internal class FileActionHandlers(
     val downloadAtQuality: () -> Unit,
     val copyDownloadLink: (() -> Unit)? = null,
     val unwrapOrFlatten: (() -> Unit)? = null,
+    val groupVaultBySource: (() -> Unit)? = null,
 )
 
 /**
@@ -220,6 +221,7 @@ internal fun fileActions(file: FileStat, commands: ItemCommands, on: FileActionH
     }
     if (file.isFolder) {
         if (commands.unwrapOrFlatten) on.unwrapOrFlatten?.let { add(DriveActions.unwrapOrFlatten(it)) }
+        on.groupVaultBySource?.let { add(DriveActions.groupVaultBySource(it)) }
         if (commands.rename) on.canonicalNameFolder?.let { add(DriveActions.canonicalName(it)) }
         on.findDuplicates?.let { add(DriveActions.findDuplicates(it)) }
         if (commands.viewSpaceMap) on.viewSpaceMap?.let { add(DriveActions.viewSpaceMap(it)) }

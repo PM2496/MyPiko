@@ -11,6 +11,7 @@ import androidx.compose.material.icons.outlined.CallSplit
 import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.ContentCut
+import androidx.compose.material.icons.outlined.CreateNewFolder
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.DeleteForever
 import androidx.compose.material.icons.outlined.Download
@@ -143,6 +144,14 @@ object DriveActions {
         onClick,
         group = ActionGroup.Organize,
         shortLabel = tr("合并", "Merge", "統合", "병합", "合併"),
+    )
+
+    fun groupVaultBySource(onClick: () -> Unit) = SheetAction(
+        Icons.Outlined.CreateNewFolder,
+        tr("按来源链接分组…", "Group by source link…", "リンク別に整理…", "출처 링크별 정리…", "按來源連結分組…"),
+        onClick,
+        group = ActionGroup.Organize,
+        shortLabel = tr("按链接分组", "By link", "リンク別", "링크별", "按連結分組"),
     )
 
     // 开着的样子用实心图钉，与侧边栏里固定的文件夹一致

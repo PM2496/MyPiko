@@ -150,6 +150,7 @@ internal class DriveItemActionIntents(
     val onRevealLocalInFileManager: (String) -> Unit,
     val onUnmountLocal: (String) -> Unit,
     val onFolderStructure: (folders: List<FileStat>, initialMode: FolderStructureMode) -> Unit,
+    val onGroupVaultBySource: ((folderId: String, folderName: String) -> Unit)? = null,
 )
 
 internal fun buildArchiveEntryActions(
@@ -260,6 +261,9 @@ internal fun buildVirtualFolderActions(
     )
     add(DriveActions.restoreFromVault { intents.onRestoreVaultFolder(file) })
     if (state.libraryView != DriveLibrary.TRASH && state.archiveView == null) {
+        intents.onGroupVaultBySource?.let { group ->
+            add(DriveActions.groupVaultBySource { group(file.id, file.name) })
+        }
         add(DriveActions.moveTo { intents.onMove(setOf(file.id)) })
     }
     if (intents.isSpoilerBlurEnabled && file.thumbnailLink.isNotEmpty()) {
@@ -563,6 +567,11 @@ internal fun buildDriveOperations(
         putOnClipboard = { cut -> state.putOnClipboard(listOf(file.id), cut) },
         copyDownloadLink = if (!file.isFolder && !file.isVaulted && !file.isUploading) ({ intents.onCopyDownloadLink(file) }) else null,
         unwrapOrFlatten = if (commands.unwrapOrFlatten) ({ intents.onFolderStructure(listOf(file), FolderStructureMode.UNWRAP) }) else null,
+        groupVaultBySource = if (file.isFolder && file.id in intents.vaultedFolders && intents.onGroupVaultBySource != null) {
+            { intents.onGroupVaultBySource.invoke(file.id, file.name) }
+        } else {
+            null
+        },
     )
     return reveal + removeRecord + fileActions(file, commands, handlers)
 }
@@ -607,6 +616,7 @@ internal fun buildDriveBackgroundActions(
     onSelectAll: () -> Unit,
     onLibraryConfirm: (LibraryConfirm) -> Unit,
     onShowFolderProperties: () -> Unit,
+    onGroupCurrentFolderBySource: (() -> Unit)? = null,
 ): List<SheetAction> = buildList {
     DriveViewMode.entries.forEach { mode ->
         add(
@@ -663,6 +673,7 @@ internal fun buildDriveBackgroundActions(
         }
     }
     add(SheetAction(Icons.Outlined.SelectAll, tr("全选", "Select all", "すべて選択", "모두 선택", "全選"), onSelectAll, group = ActionGroup.Select))
+    onGroupCurrentFolderBySource?.let { add(DriveActions.groupVaultBySource(it)) }
     addAll(libraryPageActions(state.libraryView, state.files.isEmpty(), onLibraryConfirm) { state.files.map { it.id } })
     add(DriveActions.properties(onShowFolderProperties))
 }

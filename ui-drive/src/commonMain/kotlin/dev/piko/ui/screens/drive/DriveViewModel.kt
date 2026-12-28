@@ -135,6 +135,11 @@ internal sealed interface DriveDialog {
         val folders: List<FileStat>,
         val initialMode: FolderStructureMode,
     ) : DriveDialog
+
+    data class GroupVaultBySource(
+        val folderId: String,
+        val folderName: String,
+    ) : DriveDialog
 }
 
 /** 网盘页底部/侧边操作面板状态（Screen UI State）。 */
@@ -437,6 +442,16 @@ internal class DriveViewModel(
     }
 
     fun onFolderStructureFinished(message: String) {
+        activeDialog = null
+        if (state.isSelectionMode) state.exitSelection()
+        if (message.isNotBlank()) _effects.tryEmit(DriveUiEffect.ShowSnackbar(message))
+    }
+
+    fun requestGroupVaultBySource(folderId: String, folderName: String) {
+        activeDialog = DriveDialog.GroupVaultBySource(folderId, folderName)
+    }
+
+    fun onGroupVaultBySourceFinished(message: String) {
         activeDialog = null
         if (state.isSelectionMode) state.exitSelection()
         if (message.isNotBlank()) _effects.tryEmit(DriveUiEffect.ShowSnackbar(message))
