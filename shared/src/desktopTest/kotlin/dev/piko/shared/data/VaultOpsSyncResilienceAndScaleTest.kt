@@ -26,6 +26,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.io.Buffer
+import kotlinx.io.buffered
+import kotlinx.io.files.SystemFileSystem
+import kotlinx.io.readByteArray
 import kotlinx.serialization.builtins.ListSerializer
 
 class VaultOpsSyncResilienceAndScaleTest {
@@ -333,6 +336,11 @@ class VaultOpsSyncResilienceAndScaleTest {
                     MemoryPreferences(),
                     durableDatabaseFactory = DesktopPikoTreeDatabaseFactory(workDir),
                 ) {
+                    override suspend fun downloadToFile(fileId: String, destPath: kotlinx.io.files.Path): Result<Long> {
+                        snapshotReadCount.incrementAndGet()
+                        return super.downloadToFile(fileId, destPath)
+                    }
+
                     override suspend fun readBytes(fileId: String): Result<ByteArray> {
                         val name = remoteFileIdToName[fileId]
                         if (name == null) {
@@ -362,6 +370,7 @@ class VaultOpsSyncResilienceAndScaleTest {
                     compactionThreshold = 10_000, // disable compaction for this resume test
                     pullChunkMaxBatches = 16,
                     pullChunkMaxBytes = 256L * 1024L,
+                    pullConcurrency = 1, // deterministic batch #75 kill point
                 )
                 return repo to sync
             }
@@ -449,6 +458,11 @@ class VaultOpsSyncResilienceAndScaleTest {
                 MemoryPreferences(),
                 durableDatabaseFactory = DesktopPikoTreeDatabaseFactory(workDir),
             ) {
+                override suspend fun downloadToFile(fileId: String, destPath: kotlinx.io.files.Path): Result<Long> {
+                    downloadedFileIds += fileId
+                    return super.downloadToFile(fileId, destPath)
+                }
+
                 override suspend fun readBytes(fileId: String): Result<ByteArray> {
                     downloadedFileIds += fileId
                     if (failB2.get() && fileId == idByBatch[b2.batchId]) {
@@ -645,6 +659,11 @@ class VaultOpsSyncResilienceAndScaleTest {
                 MemoryPreferences(),
                 durableDatabaseFactory = DesktopPikoTreeDatabaseFactory(workDir),
             ) {
+                override suspend fun downloadToFile(fileId: String, destPath: kotlinx.io.files.Path): Result<Long> {
+                    downloadCountAfterRestart.incrementAndGet()
+                    return super.downloadToFile(fileId, destPath)
+                }
+
                 override suspend fun readBytes(fileId: String): Result<ByteArray> {
                     downloadCountAfterRestart.incrementAndGet()
                     return super.readBytes(fileId)
@@ -697,6 +716,188 @@ class VaultOpsSyncResilienceAndScaleTest {
             repo2.durableStore?.close()
         } finally {
             workDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `streaming disk compaction uploads verified snapshot that a fresh device bootstraps cleanly`() = smoke { scope ->
+        val workDirA = Files.createTempDirectory("piko-stream-compact-a").toFile()
+        val workDirB = Files.createTempDirectory("piko-stream-compact-b").toFile()
+        try {
+            val acct = "compact-stream@piko.dev"
+            val server = FakePikPakServer()
+            val anchor = server.addFolder("Media")
+            val http = server.httpClient()
+
+            val providerA = server.provider(makeClient(http, acct))
+            val snapUploadsA = AtomicInteger(0)
+            val repoA = object : PikoDriveRepository(providerA, MemoryPreferences(), durableDatabaseFactory = DesktopPikoTreeDatabaseFactory(workDirA)) {
+                override suspend fun uploadBytes(parentId: String, name: String, bytes: ByteArray): Result<String> = runCatching {
+                    server.addFile(name, parentId, content = bytes).id
+                }
+
+                override suspend fun uploadFile(parentId: String, name: String, sourcePath: kotlinx.io.files.Path, size: Long): Result<String> = runCatching {
+                    snapUploadsA.incrementAndGet()
+                    val bytes = SystemFileSystem.source(sourcePath).buffered().use { it.readByteArray() }
+                    assertEquals(size, bytes.size.toLong(), "Exported snapshot file size must match reported size")
+                    server.addFile(name, parentId, content = bytes).id
+                }
+            }
+            val ledgerA = repoA.vaultLedger!!
+
+            // Generate 10 local batches (above compactionThreshold = 8)
+            for (i in 1..10) {
+                ledgerA.applyLocalOps(
+                    acct,
+                    listOf(
+                        VaultOp.UpsertFolder("cf_$i", anchor.id, "Series_$i", 1_000L + i),
+                        VaultOp.UpsertFile("ce_${i}_1", "vdir:cf_$i", "ep1.mp4", 5_000L + i, "GCIDC${i}A", source = "https://mypikpak.com/s/VOSERIES$i", createdAt = 2_000L + i),
+                        VaultOp.UpsertFile("ce_${i}_2", "vdir:cf_$i", "ep2.mp4", 6_000L + i, "GCIDC${i}B", source = "https://mypikpak.com/s/VOSERIES$i", createdAt = 3_000L + i),
+                    ),
+                    nowMs = 1_000L + i * 10L,
+                ).getOrThrow()
+            }
+
+            val syncA = VaultOpsSync(
+                clients = providerA,
+                driveRepo = repoA,
+                scope = scope,
+                enabled = MutableStateFlow(true),
+                pushDelayMs = 50_000L,
+                compactionThreshold = 8,
+            )
+            assertTrue(syncA.syncNow(), "Device A must push and streaming-compact all 10 batches")
+            assertEquals(1, snapUploadsA.get(), "Device A must upload compacted snapshot via streaming uploadFile")
+            assertNotNull(ledgerA.checkpointMeta(acct), "Device A must record streaming checkpoint metadata")
+
+            // Fresh Device B downloads the streaming snapshot directly to disk and bootstraps with 0 batch re-reads
+            val providerB = server.provider(makeClient(http, acct))
+            val batchDownloadsB = AtomicInteger(0)
+            val snapDownloadsB = AtomicInteger(0)
+            val repoB = object : PikoDriveRepository(providerB, MemoryPreferences(), durableDatabaseFactory = DesktopPikoTreeDatabaseFactory(workDirB)) {
+                override suspend fun downloadToFile(fileId: String, destPath: kotlinx.io.files.Path): Result<Long> {
+                    snapDownloadsB.incrementAndGet()
+                    return super.downloadToFile(fileId, destPath)
+                }
+
+                override suspend fun readBytes(fileId: String): Result<ByteArray> {
+                    batchDownloadsB.incrementAndGet()
+                    return super.readBytes(fileId)
+                }
+            }
+            val syncB = VaultOpsSync(providerB, repoB, scope, MutableStateFlow(true), pushDelayMs = 50_000L, compactionThreshold = 100)
+            assertTrue(syncB.syncNow())
+            assertEquals(1, snapDownloadsB.get(), "Device B must stream-download the compacted snapshot once")
+            assertEquals(0, batchDownloadsB.get(), "All 10 batches covered by snapshot; Device B must download 0 op files")
+
+            val ledgerB = repoB.vaultLedger!!
+            assertEquals(30, ledgerB.projection.value.activeNodeCount)
+            assertEquals(10, ledgerB.projection.value.activeFolderCount)
+            assertEquals(ledgerA.subtreeUsageOf(anchor.id), ledgerB.subtreeUsageOf(anchor.id))
+
+            // Second sync on Device B must skip snapshot too
+            assertTrue(syncB.syncNow())
+            assertEquals(1, snapDownloadsB.get())
+
+            repoA.durableStore?.close()
+            repoB.durableStore?.close()
+        } finally {
+            workDirA.deleteRecursively()
+            workDirB.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `VaultSourceOrganizer groups single-link folders, splits mixed multi-link folders, and replicates cleanly`() = smoke { scope ->
+        val workDirA = Files.createTempDirectory("piko-src-org-a").toFile()
+        val workDirB = Files.createTempDirectory("piko-src-org-b").toFile()
+        try {
+            val acct = "organize@piko.dev"
+            val server = FakePikPakServer()
+            val anchor = server.addFolder("Inbox")
+            val http = server.httpClient()
+
+            val providerA = server.provider(makeClient(http, acct))
+            val repoA = object : PikoDriveRepository(providerA, MemoryPreferences(), durableDatabaseFactory = DesktopPikoTreeDatabaseFactory(workDirA)) {
+                override suspend fun uploadBytes(parentId: String, name: String, bytes: ByteArray): Result<String> = runCatching {
+                    server.addFile(name, parentId, content = bytes).id
+                }
+            }
+            val ledgerA = repoA.vaultLedger!!
+
+            val shareLink1 = "https://mypikpak.com/s/VOAlpha111"
+            val shareLink2 = "https://mypikpak.com/s/VOBeta222"
+            val magnetLink = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Anime+Pack+2026"
+
+            ledgerA.applyLocalOps(
+                acct,
+                listOf(
+                    // Homogeneous folder 1 (shareLink1)
+                    VaultOp.UpsertFolder("fSolo1", anchor.id, "SoloPack1", 100L),
+                    VaultOp.UpsertFile("eSolo1", "vdir:fSolo1", "s1.mp4", 1000L, "G1", source = shareLink1, createdAt = 101L),
+                    // Homogeneous folder 2 (magnetLink)
+                    VaultOp.UpsertFolder("fSolo2", anchor.id, "SoloPack2", 102L),
+                    VaultOp.UpsertFile("eSolo2", "vdir:fSolo2", "m1.mp4", 2000L, "G2", source = magnetLink, createdAt = 103L),
+                    // Mixed folder containing 2 homogeneous subtrees + 1 loose file from different links
+                    VaultOp.UpsertFolder("fMixed", anchor.id, "SharedNameFolder", 104L),
+                    VaultOp.UpsertFolder("fSubA", "vdir:fMixed", "SubFromAlpha", 105L),
+                    VaultOp.UpsertFile("eSubA", "vdir:fSubA", "a1.mp4", 3000L, "G3", source = shareLink1, createdAt = 106L),
+                    VaultOp.UpsertFolder("fSubB", "vdir:fMixed", "SubFromBeta", 107L),
+                    VaultOp.UpsertFile("eSubB", "vdir:fSubB", "b1.mp4", 4000L, "G4", source = shareLink2, createdAt = 108L),
+                    VaultOp.UpsertFile("eLooseB", "vdir:fMixed", "loose_beta.mp4", 500L, "G5", source = shareLink2, createdAt = 109L),
+                    // Unsourced file directly under anchor must remain untouched
+                    VaultOp.UpsertFile("eNoSrc", anchor.id, "manual.mp4", 100L, "G6", source = null, createdAt = 110L),
+                ),
+                nowMs = 100L,
+            ).getOrThrow()
+
+            val plan = VaultSourceOrganizer.planGroupBySource(ledgerA, anchor.id)
+            assertTrue(plan.canExecute)
+            assertEquals(3, plan.groups.size, "Should detect 3 distinct source links")
+            assertEquals(4, plan.wholeFoldersToMove, "fSolo1, fSolo2, fSubA, fSubB move as whole subtrees")
+            assertEquals(1, plan.mixedFoldersToSplit, "fMixed must be split recursively")
+            assertEquals(1, plan.looseFilesToMove, "eLooseB inside fMixed moves individually")
+            assertEquals(1, plan.unsourcedFileCount, "eNoSrc has no source link")
+
+            val outcome = VaultSourceOrganizer.executeGroupBySource(ledgerA, acct, plan).getOrThrow()
+            assertEquals(3, outcome.groupCount)
+            assertEquals(4, outcome.foldersMoved)
+            assertEquals(1, outcome.filesMoved)
+
+            // Verify emptied mixed shell was pruned, unsourced file stayed at anchor, and 3 group folders exist!
+            assertFalse(ledgerA.hasVirtualFolder("vdir:fMixed"), "Emptied mixed shell folder should be pruned")
+            assertEquals(anchor.id, ledgerA.folderOfEntry("eNoSrc"), "Unsourced file must stay untouched")
+            val topFolders = ledgerA.virtualFoldersIn(anchor.id) { "" }
+            assertEquals(3, topFolders.size, "Anchor should now contain 3 link-grouped folders")
+            assertTrue(topFolders.any { it.name.contains("VOAlpha111") })
+            assertTrue(topFolders.any { it.name.contains("VOBeta222") })
+            assertTrue(topFolders.any { it.name == "Anime Pack 2026" })
+
+            // Verify total file count & bytes under anchor are 100% preserved!
+            assertEquals(6 to 10_600L, ledgerA.subtreeUsageOf(anchor.id))
+
+            // Idempotency: planning again must report nothing left to organize!
+            val planAgain = VaultSourceOrganizer.planGroupBySource(ledgerA, anchor.id)
+            assertFalse(planAgain.canExecute, "Second run must be a no-op")
+            assertEquals(3, planAgain.alreadyOrganizedFolderCount)
+
+            // Sync to Device B and confirm identical grouped hierarchy!
+            val syncA = VaultOpsSync(providerA, repoA, scope, MutableStateFlow(true), pushDelayMs = 50_000L, compactionThreshold = 100)
+            assertTrue(syncA.syncNow())
+            val providerB = server.provider(makeClient(http, acct))
+            val repoB = PikoDriveRepository(providerB, MemoryPreferences(), durableDatabaseFactory = DesktopPikoTreeDatabaseFactory(workDirB))
+            val syncB = VaultOpsSync(providerB, repoB, scope, MutableStateFlow(true), pushDelayMs = 50_000L, compactionThreshold = 100)
+            assertTrue(syncB.syncNow())
+            assertEquals(
+                ledgerA.activeNodesSnapshot().mapValues { (_, n) -> Triple(n.name, n.parentFolderId, n.isFolder) },
+                repoB.vaultLedger!!.activeNodesSnapshot().mapValues { (_, n) -> Triple(n.name, n.parentFolderId, n.isFolder) },
+            )
+
+            repoA.durableStore?.close()
+            repoB.durableStore?.close()
+        } finally {
+            workDirA.deleteRecursively()
+            workDirB.deleteRecursively()
         }
     }
 }
