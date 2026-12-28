@@ -1812,6 +1812,149 @@ class VaultOpsSyncResilienceAndScaleTest {
                 assertEquals(1, utOut3.addedFiles, "Timeout fallback should add Dir2 file")
                 assertEquals("2026-12-28T14:00:00Z", ledgerA.getShareSyncUpdateTime(utShareId, anchor.id))
                 assertTrue(timeoutElapsedMs < 2_500L, "feedPageTimeoutMs should abort hanging feed fast (took ${timeoutElapsedMs}ms)")
+
+                // 5) Timeout + pathless global `recType=follow` -> modifiedTime-guided fallback scans ONLY
+                //    recently-modified existing folders + brand-new folders while pruning old unchanged ones!
+                val mtShareId = "MtimeFallbackShare77"
+                val mtRoot = "VN7777777777cccccc00000001"
+                val mtOldDir = "VN7777777777cccccc00000002"
+                val mtModDir = "VN7777777777cccccc00000003"
+                val mtNewDir = "VN7777777777cccccc00000004"
+                val mtNewNested = "VN7777777777cccccc00000005"
+                val mtGroupName = VaultSourceOrganizer.normalizeSourceLink("https://mypikpak.com/s/$mtShareId").baseName
+                val mtBaseMs = kotlin.time.Instant.parse("2026-12-28T10:00:00Z").toEpochMilliseconds()
+                ledgerA.applyLocalOps(
+                    acct,
+                    listOf(
+                        VaultOp.UpsertFolder("mtGrp", anchor.id, mtGroupName, mtBaseMs),
+                        VaultOp.UpsertFolder("mtOld", "vdir:mtGrp", "MtOldDir", mtBaseMs),
+                        VaultOp.UpsertFile("mtOldF", "vdir:mtOld", "old.mp4", 10L, "GCID_MT_OLD", "https://mypikpak.com/s/$mtShareId", createdAt = mtBaseMs),
+                        VaultOp.UpsertFolder("mtMod", "vdir:mtGrp", "MtModDir", mtBaseMs),
+                        VaultOp.UpsertFile("mtModF", "vdir:mtMod", "existing.mp4", 20L, "GCID_MT_MOD_OLD", "https://mypikpak.com/s/$mtShareId", createdAt = mtBaseMs),
+                    ),
+                    nowMs = mtBaseMs,
+                ).getOrThrow()
+                // Previous sync saved shareUpdateTime = 10:00:00Z (with NO autoId cursor, just like VOzS!).
+                ledgerA.saveShareSyncUpdateTime(mtShareId, anchor.id, "2026-12-28T10:00:00Z")
+
+                val mtListed = Collections.synchronizedList(mutableListOf<String>())
+                val mtSource = object : dev.piko.shared.state.ShareTreeDataSource {
+                    override suspend fun followedShares(pageToken: String, pageSize: Int): Result<FollowedShareListPage> =
+                        Result.success(
+                            FollowedShareListPage(
+                                code = 0,
+                                followCount = 1,
+                                shares = listOf(
+                                    FollowedShare(
+                                        shareId = mtShareId,
+                                        shareName = "MtShare",
+                                        shareUpdateTime = "2026-12-28T16:00:00Z",
+                                    ),
+                                ),
+                                nextPageToken = "",
+                            ),
+                        )
+
+                    override suspend fun shareInfo(shareId: String, passCode: String): Result<ShareInfo> =
+                        Result.success(
+                            ShareInfo(
+                                shareStatus = ShareStatus.OK,
+                                passCodeToken = "tok",
+                                title = "MtShare",
+                                fileNum = "1",
+                                // Root modifiedTime is still old, simulating PikPak not bumping root mtime!
+                                files = listOf(FileStat(kind = FileKind.FOLDER, id = mtRoot, parentId = "", name = "MtShare", modifiedTime = "2026-12-01T00:00:00Z")),
+                                nextPageToken = "",
+                                isFollow = true,
+                            ),
+                        )
+
+                    override suspend fun shareFolderPage(
+                        shareId: String,
+                        passCodeToken: String,
+                        parentId: String,
+                        pageToken: String,
+                    ): Result<ShareFolderPage> {
+                        mtListed += parentId
+                        val files = when (parentId) {
+                            mtRoot -> listOf(
+                                FileStat(kind = FileKind.FOLDER, id = mtOldDir, parentId = mtRoot, name = "MtOldDir", modifiedTime = "2026-12-01T00:00:00Z"),
+                                FileStat(kind = FileKind.FOLDER, id = mtModDir, parentId = mtRoot, name = "MtModDir", modifiedTime = "2026-12-28T15:55:00Z"),
+                                FileStat(kind = FileKind.FOLDER, id = mtNewDir, parentId = mtRoot, name = "MtNewDir", modifiedTime = "2026-11-01T00:00:00Z"),
+                            )
+                            mtModDir -> listOf(
+                                FileStat(kind = FileKind.FILE, id = "fMtModOld", parentId = mtModDir, name = "existing.mp4", size = "20", hash = "GCID_MT_MOD_OLD"),
+                                FileStat(kind = FileKind.FILE, id = "fMtModNew", parentId = mtModDir, name = "fresh_in_existing.mp4", size = "30", hash = "GCID_MT_MOD_NEW"),
+                            )
+                            mtNewDir -> listOf(
+                                FileStat(kind = FileKind.FOLDER, id = mtNewNested, parentId = mtNewDir, name = "Nested"),
+                            )
+                            mtNewNested -> listOf(
+                                FileStat(kind = FileKind.FILE, id = "fMtNewNested", parentId = mtNewNested, name = "fresh_nested.mp4", size = "40", hash = "GCID_MT_NEW_NESTED"),
+                            )
+                            else -> emptyList()
+                        }
+                        return Result.success(ShareFolderPage(files = files, nextPageToken = ""))
+                    }
+
+                    override suspend fun shareUpdatesForShare(
+                        shareId: String,
+                        pageToken: String,
+                        pageSize: Int,
+                    ): Result<ShareUpdateListPage> {
+                        delay(5_000L) // hangs -> cut off by feedPageTimeoutMs
+                        return Result.failure(RuntimeException("unreachable"))
+                    }
+
+                    override suspend fun shareUpdates(pageToken: String, pageSize: Int): Result<ShareUpdateListPage> =
+                        Result.success(
+                            ShareUpdateListPage(
+                                code = 0,
+                                records = listOf(
+                                    // Pathless follow summary record (no folderPath / autoId=0), matching real PikPak VOzS!
+                                    ShareUpdateRecord(
+                                        autoId = 0L,
+                                        shareId = mtShareId,
+                                        recordType = "follow",
+                                        folderPath = "",
+                                        folderName = "",
+                                        updatedAt = "2026-12-28T16:00:00Z",
+                                    ),
+                                ),
+                                nextPageToken = "",
+                            ),
+                        )
+
+                    override suspend fun restoreFromShare(
+                        shareId: String,
+                        passCodeToken: String,
+                        fileIds: List<String>,
+                        toParentId: String,
+                        ancestorIds: List<String>,
+                    ): Result<Unit> = Result.success(Unit)
+
+                    override suspend fun createFolder(parentId: String, name: String): Result<String> =
+                        Result.success("stub-$name")
+                }
+
+                val mtPreloaded = VaultShareIncrementalSync.preloadFollowedShareUpdateTimes(mtSource)
+                val mtOut = VaultShareIncrementalSync.syncShareIntoFolder(
+                    ledger = ledgerA,
+                    account = acct,
+                    dataSource = mtSource,
+                    targetFolderId = anchor.id,
+                    targetFolderName = "PackFromShared",
+                    shareId = mtShareId,
+                    mode = VaultShareIncrementalSync.SyncMode.FAST_UPDATES,
+                    fallbackToFullScanIfNoFeed = false,
+                    preloadedFollowedUpdateTimes = mtPreloaded,
+                    feedPageTimeoutMs = 150L,
+                ).getOrThrow()
+                assertEquals(2, mtOut.addedFiles, "modifiedTime-guided fallback must catch both modified-existing and brand-new nested files")
+                assertTrue(mtOut.serverUpdatesAvailable)
+                assertTrue(mtOldDir !in mtListed, "Old unchanged folder must be pruned (listed=$mtListed)")
+                assertTrue(mtModDir in mtListed && mtNewDir in mtListed && mtNewNested in mtListed)
+                assertEquals("2026-12-28T16:00:00Z", ledgerA.getShareSyncUpdateTime(mtShareId, anchor.id))
             } finally {
                 repoA.durableStore?.close()
                 repoB.durableStore?.close()

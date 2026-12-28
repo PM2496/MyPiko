@@ -53,6 +53,7 @@ object VaultShareIncrementalSync {
     private const val PROBE_FEED_TIMEOUT_MS = 10_000L
     private const val DEAD_FORMAT_ABORT_THRESHOLD = 18
     private const val FIRST_RUN_TIME_SAFETY_MARGIN_MS = 24L * 60L * 60L * 1000L
+    private const val MTIME_FALLBACK_SAFETY_MARGIN_MS = 5L * 60L * 1000L
 
     enum class SyncMode {
         /** Queries PikPak's share update feed + `newIds` and walks only changed branches. */
@@ -561,6 +562,8 @@ object VaultShareIncrementalSync {
                 val displayName: String,
                 /** When true (fast-update targeted node), descend only into new/changed child folders. */
                 val pruneUnchangedSubfolders: Boolean = false,
+                /** Optional `FileStat.modifiedTime` cutoff for timeout fallback traversal. */
+                val modifiedTimeCutoffMs: Long? = null,
             )
 
             val queue = ArrayDeque<RemoteFolderTask>()
@@ -680,7 +683,8 @@ object VaultShareIncrementalSync {
 
                 // Fallback to PikPak's fast global recent updates feed (`/share_updates/v1/review`)
                 // whenever per-share `/review/all` times out or fails on slow shares.
-                if (!feedCallSucceeded) {
+                val perShareFeedFailed = !feedCallSucceeded
+                if (perShareFeedFailed) {
                     var globalToken = ""
                     var globalPageIdx = 0
                     while (globalPageIdx < MAX_GLOBAL_FALLBACK_PAGES) {
@@ -911,10 +915,12 @@ object VaultShareIncrementalSync {
                             if (res.partialLeafFallback) partialLeafFallbackCount++
                             val localDest = resolveExistingLocalDest(task.relativePath)
                             if (localDest != null) matchedLocalFolderCount++
-                            // On first run (no cursor yet), PikPak's review/all returns empty record timestamps
-                            // and hundreds of historical records. Skip already-saved folders whose remote
-                            // `modifiedTime` is strictly older than (latestLocalCreatedAt - 24h) and not in newIds.
+                            // On first run (no cursor or savedUpdateTime yet), PikPak's review/all returns empty
+                            // record timestamps and hundreds of historical records. Skip already-saved folders
+                            // whose remote `modifiedTime` is strictly older than (latestLocalCreatedAt - 24h)
+                            // and not in newIds.
                             val isUnchangedHistoricalFolder = lastCursor == null &&
+                                savedShareUpdateTime == null &&
                                 firstRunCutoffMs != null &&
                                 localDest != null &&
                                 task.remoteFolderId !in info.newIds &&
@@ -993,6 +999,66 @@ object VaultShareIncrementalSync {
                     }
                 }
 
+                // When per-share `/review/all` timed out or failed and global `/review` yielded no
+                // concrete folder paths (e.g. only pathless `recType=follow` or 0 records), fall back
+                // to a bounded `modifiedTime`-guided scan from the share root: descends ONLY into
+                // brand-new folders and folders whose `modifiedTime >= mtimeFallbackCutoffMs`, pruning
+                // all unchanged historical subtrees in O(1)!
+                val hasConcreteFeedPaths = uniquePathVariants.any { (primary, fallback) ->
+                    primary.isNotEmpty() || !fallback.isNullOrEmpty()
+                }
+                val savedUpdateMs = savedShareUpdateTime?.let(::parseTimestampMillis)
+                val mtimeFallbackCutoffMs = savedUpdateMs?.let { (it - MTIME_FALLBACK_SAFETY_MARGIN_MS).coerceAtLeast(0L) }
+                    ?: firstRunCutoffMs
+                var usedMtimeFallback = false
+                if (perShareFeedFailed &&
+                    (usedGlobalFallback || !fallbackToFullScanIfNoFeed) &&
+                    !hasConcreteFeedPaths &&
+                    skippedOldByFolderMod == 0 &&
+                    mtimeFallbackCutoffMs != null &&
+                    mtimeFallbackCutoffMs > 0L
+                ) {
+                    val mtimeRootRemoteId = singleRootFolder?.id ?: effectiveBaseRemoteId
+                    val mtimeRootRelPath = if (singleRootFolder != null && !stripSingleRoot &&
+                        childFolderByParentAndName[existingGroupRootId]?.containsKey(singleRootFolder.name) == true
+                    ) {
+                        listOf(singleRootFolder.name)
+                    } else {
+                        emptyList()
+                    }
+                    val mtimeRootTask = RemoteFolderTask(
+                        remoteFolderId = mtimeRootRemoteId,
+                        relativePath = mtimeRootRelPath,
+                        displayName = singleRootFolder?.name ?: shareTitle,
+                        pruneUnchangedSubfolders = true,
+                        modifiedTimeCutoffMs = mtimeFallbackCutoffMs,
+                    )
+                    if (queue.isNotEmpty()) {
+                        val upgraded = ArrayDeque<RemoteFolderTask>(queue.size)
+                        var replacedRoot = false
+                        while (queue.isNotEmpty()) {
+                            val t = queue.removeFirst()
+                            if (t.remoteFolderId == effectiveBaseRemoteId || t.remoteFolderId == "") {
+                                if (!replacedRoot) {
+                                    visitedRemoteFolders.add(mtimeRootRemoteId)
+                                    upgraded.addLast(mtimeRootTask)
+                                    replacedRoot = true
+                                }
+                            } else {
+                                upgraded.addLast(t)
+                            }
+                        }
+                        queue.addAll(upgraded)
+                        usedMtimeFallback = replacedRoot
+                    } else if (visitedRemoteFolders.add(mtimeRootRemoteId)) {
+                        queue.addLast(mtimeRootTask)
+                        usedMtimeFallback = true
+                    }
+                    if (usedMtimeFallback) {
+                        serverUpdatesAvailable = true
+                    }
+                }
+
                 fastPathUnresolvedCount = unresolvedPathCount
                 PikoLog.i(
                     TAG,
@@ -1000,7 +1066,7 @@ object VaultShareIncrementalSync {
                         "skippedOldMod=$skippedOldByFolderMod, matchedLocal=$matchedLocalFolderCount/$resolvedPathCount, " +
                         "uniquePaths=${uniquePathVariants.size}, resolvedPaths=$resolvedPathCount (partialLeaf=$partialLeafFallbackCount, abortedDead=$abortedDeadFormat), " +
                         "unresolvedPaths=$unresolvedPathCount, newIds=${info.newIds.size}, seededFolders=${queue.size}, " +
-                        "cursor=$lastCursor, maxAutoId=$highestUpdateAutoId, feedErr=$feedError",
+                        "mtimeFallback=$usedMtimeFallback, cursor=$lastCursor, maxAutoId=$highestUpdateAutoId, feedErr=$feedError",
                 )
 
                 // Only advance cursor if we genuinely synced (either caught up with 0 new records, pruned
@@ -1018,6 +1084,7 @@ object VaultShareIncrementalSync {
                     (queue.isNotEmpty() || skippedOldByFolderMod > 0 || (collectedRecords.isEmpty() && (lastCursor != null || skippedOldByTime > 0)))
                 allowSaveUpdateTime = remoteShareUpdateTime != null && (
                     allowSaveCursor ||
+                        usedMtimeFallback ||
                         skippedOldByFolderMod > 0 ||
                         shareOlderThanLocalSave ||
                         (feedCallSucceeded && collectedRecords.isEmpty() && !hasUnseenNewIds && (lastCursor != null || skippedOldByTime > 0))
@@ -1261,9 +1328,13 @@ object VaultShareIncrementalSync {
                                     childFolderByParentAndName[it]?.containsKey(stat.name) == true
                                 } == true
                                 val existsAnywhereInScope = stat.name in folderIdsByName
+                                val childModMs = parseTimestampMillis(stat.modifiedTime)
+                                val recentlyModified = task.modifiedTimeCutoffMs != null &&
+                                    childModMs != null &&
+                                    childModMs >= task.modifiedTimeCutoffMs
                                 val shouldDescend = if (!task.pruneUnchangedSubfolders) {
                                     true
-                                } else if (stat.id in changedNodeIds) {
+                                } else if (stat.id in changedNodeIds || recentlyModified) {
                                     true
                                 } else if (existingLocalDest != null) {
                                     // Parent matched locally -> only descend into genuinely new child subfolders!
@@ -1283,6 +1354,7 @@ object VaultShareIncrementalSync {
                                             displayName = stat.name,
                                             // Once inside a brand-new folder, scan its entire new subtree!
                                             pruneUnchangedSubfolders = task.pruneUnchangedSubfolders && !isBrandNewSubfolder,
+                                            modifiedTimeCutoffMs = if (isBrandNewSubfolder) null else task.modifiedTimeCutoffMs,
                                         ),
                                     )
                                 }
