@@ -18,6 +18,8 @@ import io.github.nihildigit.pikpak.ShareFolderPage
 import io.github.nihildigit.pikpak.ShareInfo
 import io.github.nihildigit.pikpak.ShareStatus
 import io.github.nihildigit.pikpak.ShareUnavailableException
+import io.github.nihildigit.pikpak.ShareUpdateListPage
+import io.github.nihildigit.pikpak.ShareUpdateRecord
 import io.ktor.client.HttpClient
 import java.nio.file.Files
 import java.util.Collections
@@ -1066,6 +1068,162 @@ class VaultOpsSyncResilienceAndScaleTest {
         } finally {
             workDirA.deleteRecursively()
             workDirB.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `VaultShareIncrementalSync fast updates jump directly to changed folders without crawling unchanged tree`() = smoke { scope ->
+        val workDir = Files.createTempDirectory("piko-share-fast").toFile()
+        try {
+            val acct = "fastsync@piko.dev"
+            val server = FakePikPakServer()
+            val anchor = server.addFolder("FastRoot")
+            val http = server.httpClient()
+            val provider = server.provider(makeClient(http, acct))
+            val repo = PikoDriveRepository(provider, MemoryPreferences(), durableDatabaseFactory = DesktopPikoTreeDatabaseFactory(workDir))
+            val ledger = repo.vaultLedger!!
+            val shareId = "VOFast100"
+            val shareUrl = "https://mypikpak.com/s/$shareId"
+
+            // Local already has 100 folders ("Dir_1".."Dir_100"), each with 1 old file.
+            val initOps = ArrayList<VaultOp>()
+            initOps += VaultOp.UpsertFolder("fShare", anchor.id, "BigShare", 10L)
+            for (i in 1..100) {
+                initOps += VaultOp.UpsertFolder("fDir$i", "vdir:fShare", "Dir_$i", 10L + i)
+                initOps += VaultOp.UpsertFile("eOld$i", "vdir:fDir$i", "old_$i.mp4", 1_000L, "GCID_OLD_$i", source = shareUrl, createdAt = 200L + i)
+            }
+            ledger.applyLocalOps(acct, initOps, nowMs = 500L).getOrThrow()
+
+            // Remote share has 100 folders, but ONLY Dir_42 was updated with 1 new file + 1 brand-new subfolder NewDrop/drop.mp4.
+            val byParent = HashMap<String, MutableList<FileStat>>()
+            val rootChildren = ArrayList<FileStat>()
+            for (i in 1..100) {
+                val id = "rDir$i"
+                rootChildren += FileStat(kind = FileKind.FOLDER, id = id, parentId = "rShare", name = "Dir_$i")
+                val files = mutableListOf(
+                    FileStat(kind = FileKind.FILE, id = "rfOld$i", parentId = id, name = "old_$i.mp4", size = "1000", hash = "GCID_OLD_$i"),
+                )
+                if (i == 42) {
+                    files += FileStat(kind = FileKind.FILE, id = "rfNew42", parentId = id, name = "new_42.mp4", size = "2000", hash = "GCID_NEW_42")
+                    files += FileStat(kind = FileKind.FOLDER, id = "rNewDrop", parentId = id, name = "NewDrop")
+                }
+                if (i == 7) {
+                    files += FileStat(kind = FileKind.FILE, id = "rfNew7", parentId = id, name = "scoped_7.mp4", size = "3000", hash = "GCID_NEW_7")
+                }
+                byParent[id] = files
+            }
+            byParent["rNewDrop"] = mutableListOf(
+                FileStat(kind = FileKind.FILE, id = "rfDrop1", parentId = "rNewDrop", name = "drop.mp4", size = "4000", hash = "GCID_DROP_1"),
+            )
+            byParent[""] = mutableListOf(FileStat(kind = FileKind.FOLDER, id = "rShare", parentId = "", name = "BigShare"))
+            byParent["rShare"] = rootChildren
+
+            val listedFolderIds = Collections.synchronizedList(mutableListOf<String>())
+            val fakeShare = object : ShareTreeDataSource {
+                override suspend fun shareInfo(shareId: String, passCode: String): Result<ShareInfo> = Result.success(
+                    ShareInfo(
+                        shareStatus = ShareStatus.OK,
+                        passCodeToken = "TOK",
+                        title = "BigShare",
+                        fileNum = "1",
+                        files = byParent[""].orEmpty(),
+                        nextPageToken = "",
+                        isFollow = true,
+                    ),
+                )
+
+                override suspend fun shareFolderPage(
+                    shareId: String,
+                    passCodeToken: String,
+                    parentId: String,
+                    pageToken: String,
+                ): Result<ShareFolderPage> {
+                    listedFolderIds += parentId
+                    return Result.success(ShareFolderPage(files = byParent[parentId].orEmpty(), nextPageToken = ""))
+                }
+
+                override suspend fun shareUpdatesForShare(
+                    shareId: String,
+                    pageToken: String,
+                    pageSize: Int,
+                ): Result<ShareUpdateListPage> = Result.success(
+                    ShareUpdateListPage(
+                        code = 0,
+                        records = listOf(
+                            ShareUpdateRecord(
+                                autoId = 5001L,
+                                shareId = shareId,
+                                shareTitle = "BigShare",
+                                fileCount = 2,
+                                fileIds = "rfNew42,rNewDrop",
+                                folderName = "Dir_42",
+                                // Simulate PikPak including owner's private parent path prefix!
+                                folderPath = "/OwnerPrivateRoot/BigShare/Dir_42",
+                            ),
+                        ),
+                        nextPageToken = "",
+                    ),
+                )
+
+                override suspend fun restoreFromShare(shareId: String, passCodeToken: String, fileIds: List<String>, toParentId: String, ancestorIds: List<String>) =
+                    Result.failure<Unit>(UnsupportedOperationException())
+
+                override suspend fun createFolder(parentId: String, name: String) =
+                    Result.failure<String>(UnsupportedOperationException())
+            }
+
+            // 1. FAST_UPDATES must jump directly to Dir_42 + NewDrop without listing the other 99 folders!
+            val fastOutcome = VaultShareIncrementalSync.syncShareIntoFolder(
+                ledger = ledger,
+                account = acct,
+                dataSource = fakeShare,
+                targetFolderId = "vdir:fShare",
+                targetFolderName = "BigShare",
+                shareId = shareId,
+                mode = VaultShareIncrementalSync.SyncMode.FAST_UPDATES,
+            ).getOrThrow()
+
+            assertEquals(VaultShareIncrementalSync.SyncMode.FAST_UPDATES, fastOutcome.usedMode)
+            assertEquals(2, fastOutcome.addedFiles, "Should add new_42.mp4 and NewDrop/drop.mp4")
+            assertEquals(1, fastOutcome.addedFolders, "Should lazily create NewDrop")
+            assertTrue(fastOutcome.foldersScanned <= 3, "Must NOT crawl all 100 folders; scanned=${fastOutcome.foldersScanned}")
+            assertTrue("rDir1" !in listedFolderIds && "rDir99" !in listedFolderIds, "Unchanged folders must never be listed")
+            assertEquals(5001L, ledger.getShareSyncCursor(shareId, "vdir:fShare"))
+
+            // 2. Second FAST_UPDATES run hits cursor 5001L and scans 0 folders!
+            listedFolderIds.clear()
+            val secondFast = VaultShareIncrementalSync.syncShareIntoFolder(
+                ledger = ledger,
+                account = acct,
+                dataSource = fakeShare,
+                targetFolderId = "vdir:fShare",
+                targetFolderName = "BigShare",
+                shareId = shareId,
+                mode = VaultShareIncrementalSync.SyncMode.FAST_UPDATES,
+                fallbackToFullScanIfNoFeed = false,
+            ).getOrThrow()
+            assertEquals(0, secondFast.addedFiles)
+            assertEquals(0, secondFast.foldersScanned)
+            assertTrue(listedFolderIds.isEmpty(), "Cursor-caught-up fast sync should make zero folder listings")
+
+            // 3. Scoped subfolder sync on Dir_7 only scans Dir_7!
+            listedFolderIds.clear()
+            val scoped = VaultShareIncrementalSync.syncShareIntoFolder(
+                ledger = ledger,
+                account = acct,
+                dataSource = fakeShare,
+                targetFolderId = "vdir:fShare",
+                targetFolderName = "BigShare",
+                shareId = shareId,
+                selectedRootFolderIds = setOf("rDir7"),
+            ).getOrThrow()
+            assertEquals(1, scoped.addedFiles)
+            assertEquals(1, scoped.foldersScanned)
+            assertTrue("rDir7" in listedFolderIds && "rDir8" !in listedFolderIds)
+
+            repo.durableStore?.close()
+        } finally {
+            workDir.deleteRecursively()
         }
     }
 }

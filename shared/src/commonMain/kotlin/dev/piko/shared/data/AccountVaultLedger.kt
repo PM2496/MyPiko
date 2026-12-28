@@ -1174,6 +1174,36 @@ class AccountVaultLedger(
         }
     }
 
+    /** Reads the highest `ShareUpdateRecord.autoId` already synced for `(shareId, targetFolderId)`. */
+    fun getShareSyncCursor(shareId: String, targetFolderId: String): Long? {
+        val cleanId = shareId.trim()
+        if (cleanId.isEmpty()) return null
+        val db = activeDbOrNull() ?: return null
+        return runCatching {
+            db.readTransaction {
+                db.scalarString(
+                    "SELECT value FROM vault_ledger_meta WHERE key = ?",
+                    listOf("share_sync_cursor:$cleanId:$targetFolderId"),
+                )?.toLongOrNull()
+            }
+        }.getOrNull()
+    }
+
+    /** Persists the latest `ShareUpdateRecord.autoId` watermark for `(shareId, targetFolderId)`. */
+    fun saveShareSyncCursor(shareId: String, targetFolderId: String, autoId: Long) {
+        val cleanId = shareId.trim()
+        if (cleanId.isEmpty() || autoId <= 0L) return
+        val db = activeDbOrNull() ?: return
+        runCatching {
+            db.transaction {
+                db.execute(
+                    "INSERT OR REPLACE INTO vault_ledger_meta(key, value) VALUES (?, ?)",
+                    listOf("share_sync_cursor:$cleanId:$targetFolderId", autoId.toString()),
+                )
+            }
+        }
+    }
+
     /** Test/diagnostic helper returning all active reachable nodes; avoid calling on huge production datasets. */
     internal fun activeNodesSnapshot(): Map<String, NodeRecord> {
         val db = activeDbOrNull() ?: return emptyMap()

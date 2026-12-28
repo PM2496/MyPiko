@@ -12,7 +12,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -66,15 +68,27 @@ internal fun SyncVaultFromSourceDialog(
     var passCode by remember(folderId) { mutableStateOf("") }
     var needsPassCodePrompt by remember(folderId) { mutableStateOf(false) }
 
+    var syncMode by remember(folderId) { mutableStateOf(VaultShareIncrementalSync.SyncMode.FAST_UPDATES) }
+    var autoFollow by remember(folderId) { mutableStateOf(true) }
+
+    // Optional on-demand probe (returns live update-feed status + selectable top-level subfolders).
+    var probing by remember(folderId) { mutableStateOf(false) }
+    var probeResult by remember(folderId) { mutableStateOf<VaultShareIncrementalSync.ShareSyncProbe?>(null) }
+    var selectedSubfolderIds by remember(folderId) { mutableStateOf<Set<String>>(emptySet()) }
+
     var syncing by remember(folderId) { mutableStateOf(false) }
     var syncJob by remember(folderId) { mutableStateOf<Job?>(null) }
     var progress by remember(folderId) { mutableStateOf<VaultShareIncrementalSync.SyncProgress?>(null) }
     var errorMessage by remember(folderId) { mutableStateOf<String?>(null) }
+    var infoNotice by remember(folderId) { mutableStateOf<String?>(null) }
 
     LaunchedEffect(folderId, ledger) {
         discovering = true
         errorMessage = null
+        infoNotice = null
         needsPassCodePrompt = false
+        probeResult = null
+        selectedSubfolderIds = emptySet()
         if (ledger == null) {
             sources = emptyList()
             selectedShareId = null
@@ -90,6 +104,59 @@ internal fun SyncVaultFromSourceDialog(
     }
 
     val selectedSource = sources.firstOrNull { it.shareId == selectedShareId }
+
+    // Auto-probe the selected share once to show update-feed availability & selectable subfolders.
+    LaunchedEffect(selectedSource?.shareId, ledger) {
+        val src = selectedSource
+        if (src == null || ledger == null) {
+            probeResult = null
+            selectedSubfolderIds = emptySet()
+            return@LaunchedEffect
+        }
+        probing = true
+        probeResult = null
+        selectedSubfolderIds = emptySet()
+        errorMessage = null
+        infoNotice = null
+        VaultShareIncrementalSync.probeShareForSync(
+            ledger = ledger,
+            dataSource = driveRepo.asShareTreeDataSource(),
+            targetFolderId = folderId,
+            targetFolderName = folderName,
+            shareId = src.shareId,
+            passCode = src.savedPassCode,
+            sourceUrl = src.rawUrl,
+        )
+            .onSuccess { probed ->
+                probeResult = probed
+                needsPassCodePrompt = false
+                if (!probed.fastFeedAvailable && syncMode == VaultShareIncrementalSync.SyncMode.FAST_UPDATES) {
+                    infoNotice = if (!probed.isFollowed && !probed.forbidFollow) {
+                        tr(
+                            "服务端暂未返回该分享的历史更新动态；建议勾选「自动关注」或下方指定子目录后同步。",
+                            "No server update feed yet; enable auto-follow or pick specific subfolders below.",
+                            "サーバー更新履歴がありません。フォローまたはサブフォルダー指定をお試しください。",
+                            "서버 업데이트 내역이 아직 없습니다. 자동 팔로우 또는 하위 폴더 선택을 권장합니다.",
+                            "伺服器暫無此分享的更新動態；建議勾選「自動關注」或指定子目錄同步。",
+                        )
+                    } else {
+                        tr(
+                            "服务端暂无更新动态记录，可勾选下方指定子目录或切换到「全量核对（6 并发）」。",
+                            "No server update records returned; pick specific subfolders or switch to 6-way full scan.",
+                            "更新履歴がありません。サブフォルダー指定または全件確認をご利用ください。",
+                            "업데이트 내역이 없습니다. 하위 폴더 선택 또는 전체 확인을 사용하세요.",
+                            "伺服器暫無更新動態記錄，可勾選子目錄或切換「全量核對（6 並發）」。",
+                        )
+                    }
+                }
+            }
+            .onFailure { err ->
+                if ((err as? ShareUnavailableException)?.needsPassCode == true) {
+                    needsPassCodePrompt = true
+                }
+            }
+        probing = false
+    }
 
     fun dismissDialog() {
         syncJob?.cancel()
@@ -113,7 +180,7 @@ internal fun SyncVaultFromSourceDialog(
         text = {
             Column(
                 modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(
                     tr(
@@ -166,19 +233,8 @@ internal fun SyncVaultFromSourceDialog(
 
                     else -> {
                         if (sources.size > 1) {
-                            Text(
-                                tr(
-                                    "检测到 ${sources.size} 个分享链接，请选择要检查更新的链接：",
-                                    "Found ${sources.size} share links; choose one to sync:",
-                                    "${sources.size} 件の共有リンクを検出しました。同期するリンクを選択してください：",
-                                    "${sources.size}개의 공유 링크를 찾았습니다. 동기화할 링크를 선택하세요:",
-                                    "偵測到 ${sources.size} 個分享連結，請選擇要檢查更新的連結：",
-                                ),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
                             LazyColumn(
-                                modifier = Modifier.fillMaxWidth().heightIn(max = 180.dp),
+                                modifier = Modifier.fillMaxWidth().heightIn(max = 130.dp),
                                 verticalArrangement = Arrangement.spacedBy(2.dp),
                             ) {
                                 items(sources, key = { it.shareId }) { src ->
@@ -192,7 +248,7 @@ internal fun SyncVaultFromSourceDialog(
                                                 needsPassCodePrompt = false
                                                 errorMessage = null
                                             }
-                                            .padding(vertical = 4.dp),
+                                            .padding(vertical = 2.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
                                         RadioButton(
@@ -243,6 +299,170 @@ internal fun SyncVaultFromSourceDialog(
                                     "로컬에 ${selectedSource.existingFileCount}개의 참조 파일",
                                     "本機已有 ${selectedSource.existingFileCount} 個引用檔案",
                                 ),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+
+                        // Sync mode selector: Fast Server Updates vs 6-way Full Scan
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            FilterChip(
+                                selected = syncMode == VaultShareIncrementalSync.SyncMode.FAST_UPDATES && selectedSubfolderIds.isEmpty(),
+                                enabled = !syncing,
+                                onClick = {
+                                    syncMode = VaultShareIncrementalSync.SyncMode.FAST_UPDATES
+                                    selectedSubfolderIds = emptySet()
+                                    errorMessage = null
+                                },
+                                label = {
+                                    Text(
+                                        tr("极速更新（动态）", "Fast updates", "高速更新", "빠른 업데이트", "極速更新（動態）"),
+                                        maxLines = 1,
+                                    )
+                                },
+                            )
+                            FilterChip(
+                                selected = syncMode == VaultShareIncrementalSync.SyncMode.FULL_SCAN || selectedSubfolderIds.isNotEmpty(),
+                                enabled = !syncing,
+                                onClick = {
+                                    syncMode = VaultShareIncrementalSync.SyncMode.FULL_SCAN
+                                    errorMessage = null
+                                },
+                                label = {
+                                    Text(
+                                        tr("全量核对（6 并发）", "Full scan (6x)", "全件確認 (6並列)", "전체 확인 (6병렬)", "全量核對（6 並發）"),
+                                        maxLines = 1,
+                                    )
+                                },
+                            )
+                        }
+
+                        if (probing) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                                Text(
+                                    tr(
+                                        "正在查询服务端更新动态与顶层目录…",
+                                        "Checking server update feed and top folders…",
+                                        "サーバーの更新履歴を確認中…",
+                                        "서버 업데이트 내역 확인 중…",
+                                        "正在查詢伺服器更新動態與頂層目錄…",
+                                    ),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+
+                        val probed = probeResult
+                        if (probed != null) {
+                            if (probed.fastFeedAvailable) {
+                                Text(
+                                    tr(
+                                        "服务端检测到 ${probed.pendingUpdatesSinceCursor} 条待同步更新动态" +
+                                            (if (probed.newIdsCount > 0) " · ${probed.newIdsCount} 项新增标记" else "") +
+                                            "，将直达变更目录（无需遍历全树）。",
+                                        "Server reports ${probed.pendingUpdatesSinceCursor} update events" +
+                                            (if (probed.newIdsCount > 0) " · ${probed.newIdsCount} new markers" else "") +
+                                            "; will jump directly to changed folders.",
+                                        "サーバーに ${probed.pendingUpdatesSinceCursor} 件の更新履歴があります。",
+                                        "서버에 ${probed.pendingUpdatesSinceCursor}건의 업데이트 기록이 있습니다.",
+                                        "伺服器偵測到 ${probed.pendingUpdatesSinceCursor} 筆待同步更新動態，將直達變更目錄。",
+                                    ),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                            }
+
+                            if (!probed.isFollowed && !probed.forbidFollow) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable(enabled = !syncing) { autoFollow = !autoFollow },
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Checkbox(
+                                        checked = autoFollow,
+                                        enabled = !syncing,
+                                        onCheckedChange = { autoFollow = it },
+                                    )
+                                    Text(
+                                        tr(
+                                            "自动关注此分享（便于后续秒级接收更新动态）",
+                                            "Auto-follow this share for instant future update feeds",
+                                            "この共有を自動フォロー（次回から高速更新）",
+                                            "이 공유 자동 팔로우(향후 빠른 업데이트 수신)",
+                                            "自動關注此分享（便於後續秒級接收更新動態）",
+                                        ),
+                                        style = MaterialTheme.typography.bodySmall,
+                                    )
+                                }
+                            }
+
+                            if (probed.selectableSubfolders.size > 1) {
+                                Text(
+                                    tr(
+                                        "可选：只同步指定子目录（已选 ${selectedSubfolderIds.size} 个，不选则按上方模式同步）",
+                                        "Optional: sync only selected subfolders (${selectedSubfolderIds.size} picked)",
+                                        "任意：特定のサブフォルダーのみ同期（${selectedSubfolderIds.size} 件選択）",
+                                        "선택: 특정 하위 폴더만 동기화 (${selectedSubfolderIds.size}개 선택됨)",
+                                        "可選：僅同步指定子目錄（已選 ${selectedSubfolderIds.size} 個）",
+                                    ),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                LazyColumn(
+                                    modifier = Modifier.fillMaxWidth().heightIn(max = 150.dp),
+                                    verticalArrangement = Arrangement.spacedBy(1.dp),
+                                ) {
+                                    items(probed.selectableSubfolders, key = { it.remoteId }) { sub ->
+                                        val checked = sub.remoteId in selectedSubfolderIds
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clickable(enabled = !syncing) {
+                                                    selectedSubfolderIds = if (checked) {
+                                                        selectedSubfolderIds - sub.remoteId
+                                                    } else {
+                                                        selectedSubfolderIds + sub.remoteId
+                                                    }
+                                                }
+                                                .padding(vertical = 2.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Checkbox(
+                                                checked = checked,
+                                                enabled = !syncing,
+                                                onCheckedChange = { isChecked ->
+                                                    selectedSubfolderIds = if (isChecked) {
+                                                        selectedSubfolderIds + sub.remoteId
+                                                    } else {
+                                                        selectedSubfolderIds - sub.remoteId
+                                                    }
+                                                },
+                                            )
+                                            Text(
+                                                text = if (sub.isNew) "${sub.name}  [新]" else sub.name,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (infoNotice != null && selectedSubfolderIds.isEmpty() && syncMode == VaultShareIncrementalSync.SyncMode.FAST_UPDATES) {
+                            Text(
+                                infoNotice.orEmpty(),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -331,14 +551,24 @@ internal fun SyncVaultFromSourceDialog(
             PikoDialogConfirm(
                 label = if (syncing) {
                     tr("同步中…", "Syncing…", "同期中…", "동기화 중…", "同步中…")
+                } else if (selectedSubfolderIds.isNotEmpty()) {
+                    tr("同步所选目录", "Sync selected", "選択を同期", "선택 동기화", "同步所選目錄")
+                } else if (syncMode == VaultShareIncrementalSync.SyncMode.FAST_UPDATES) {
+                    tr("极速同步更新", "Fast sync", "高速同期", "빠른 동기화", "極速同步更新")
                 } else {
-                    tr("检查并补全", "Sync new files", "新規同期", "새 파일 동기화", "檢查並補齊")
+                    tr("全量核对补全", "Full sync", "全件同期", "전체 동기화", "全量核對補齊")
                 },
                 enabled = !discovering && !syncing && selectedSource != null && ledger != null && account != null,
                 onClick = {
                     val targetSource = selectedSource ?: return@PikoDialogConfirm
                     val targetLedger = ledger ?: return@PikoDialogConfirm
                     val targetAccount = account ?: return@PikoDialogConfirm
+                    val chosenSubfolders = selectedSubfolderIds.takeIf { it.isNotEmpty() }
+                    val chosenMode = if (chosenSubfolders != null) {
+                        VaultShareIncrementalSync.SyncMode.FULL_SCAN
+                    } else {
+                        syncMode
+                    }
                     syncing = true
                     errorMessage = null
                     needsPassCodePrompt = false
@@ -354,27 +584,51 @@ internal fun SyncVaultFromSourceDialog(
                                 shareId = targetSource.shareId,
                                 passCode = passCode,
                                 sourceUrl = targetSource.rawUrl,
+                                mode = chosenMode,
+                                selectedRootFolderIds = chosenSubfolders,
+                                autoFollow = autoFollow,
+                                // In explicit Fast mode, don't silently trigger a slow full-tree crawl when feed is absent;
+                                // tell the user clearly so they can pick subfolders or switch to 6-way full scan.
+                                fallbackToFullScanIfNoFeed = chosenMode != VaultShareIncrementalSync.SyncMode.FAST_UPDATES,
                                 onProgress = { progress = it },
                             )
                                 .onSuccess { outcome ->
                                     if (outcome.touchedFolders.isNotEmpty()) {
                                         driveRepo.applyChange(DriveChange.ContentsChanged(outcome.touchedFolders))
                                     }
-                                    val msg = if (outcome.addedFiles > 0) {
-                                        tr(
-                                            "已从来源链接新增 ${outcome.addedFiles} 个文件（跳过 ${outcome.skippedFiles} 个已有文件）",
-                                            "Added ${outcome.addedFiles} new files from source (${outcome.skippedFiles} existing skipped)",
-                                            "共有リンクから ${outcome.addedFiles} 件の新規ファイルを追加しました",
-                                            "출처 링크에서 새 파일 ${outcome.addedFiles}개 추가 완료",
-                                            "已從來源連結新增 ${outcome.addedFiles} 個檔案（略過 ${outcome.skippedFiles} 個既有檔案）",
-                                        )
+                                    val modeTag = if (outcome.usedMode == VaultShareIncrementalSync.SyncMode.FAST_UPDATES) {
+                                        tr("极速更新", "fast sync", "高速更新", "빠른 동기화", "極速更新")
                                     } else {
-                                        tr(
-                                            "来源链接暂无新增文件（已核对 ${outcome.skippedFiles} 个文件）",
-                                            "No new files in source link (${outcome.skippedFiles} checked)",
-                                            "新規ファイルはありませんでした（${outcome.skippedFiles} 件確認）",
-                                            "출처 링크에 새 파일이 없습니다 (${outcome.skippedFiles}개 확인)",
-                                            "來源連結暫無新增檔案（已核對 ${outcome.skippedFiles} 個檔案）",
+                                        tr("并发扫描", "scan", "並列スキャン", "병렬 스캔", "並發掃描")
+                                    }
+                                    val msg = when {
+                                        outcome.addedFiles > 0 -> tr(
+                                            "[$modeTag] 新增 ${outcome.addedFiles} 个文件（扫描 ${outcome.foldersScanned} 个目录，跳过 ${outcome.skippedFiles} 个已有）",
+                                            "[$modeTag] Added ${outcome.addedFiles} files (${outcome.foldersScanned} folders, ${outcome.skippedFiles} skipped)",
+                                            "[$modeTag] ${outcome.addedFiles} 件の新規ファイルを追加しました",
+                                            "[$modeTag] 새 파일 ${outcome.addedFiles}개 추가 완료",
+                                            "[$modeTag] 新增 ${outcome.addedFiles} 個檔案（掃描 ${outcome.foldersScanned} 個目錄）",
+                                        )
+                                        chosenMode == VaultShareIncrementalSync.SyncMode.FAST_UPDATES && !outcome.serverUpdatesAvailable -> {
+                                            syncing = false
+                                            syncMode = VaultShareIncrementalSync.SyncMode.FULL_SCAN
+                                            errorMessage = tr(
+                                                "服务端暂无该分享的更新动态记录" +
+                                                    (if (outcome.followedNow) "（已为你自动关注，后续更新可秒级同步）" else "") +
+                                                    "；已为你切到「全量核对（6 并发）」，也可勾选指定子目录后再点同步。",
+                                                "No server update feed yet; switched to 6-way full scan or pick specific subfolders.",
+                                                "サーバー更新履歴がないため、全件確認に切り替えました。",
+                                                "서버 업데이트 기록이 없어 전체 확인으로 전환했습니다.",
+                                                "伺服器暫無更新動態記錄，已切至「全量核對（6 並發）」，或可勾選子目錄同步。",
+                                            )
+                                            return@onSuccess
+                                        }
+                                        else -> tr(
+                                            "[$modeTag] 暂无新增文件（核对 ${outcome.foldersScanned} 个目录 / ${outcome.skippedFiles} 个已有文件）",
+                                            "[$modeTag] No new files (${outcome.foldersScanned} folders / ${outcome.skippedFiles} checked)",
+                                            "[$modeTag] 新規ファイルはありませんでした",
+                                            "[$modeTag] 새 파일이 없습니다",
+                                            "[$modeTag] 暫無新增檔案（核對 ${outcome.foldersScanned} 個目錄）",
                                         )
                                     }
                                     onFinished(msg)

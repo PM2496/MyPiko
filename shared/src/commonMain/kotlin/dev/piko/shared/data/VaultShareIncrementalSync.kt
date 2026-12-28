@@ -4,8 +4,10 @@ import dev.piko.shared.log.PikoLog
 import dev.piko.shared.state.ShareTreeDataSource
 import dev.piko.shared.work.PikoDurableStore
 import io.github.nihildigit.pikpak.FileStat
+import io.github.nihildigit.pikpak.ShareUpdateRecord
 import io.github.nihildigit.pikpak.shareIdFromUrl
 import kotlin.time.Clock
+import kotlin.time.TimeSource
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -16,19 +18,19 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 /**
- * Lightweight on-demand incremental updater ("Option B") for reference-saved PikPak share links.
+ * High-efficiency on-demand incremental updater for reference-saved PikPak share links.
  *
- * Given a target folder in [AccountVaultLedger] and one of its recorded PikPak share links:
- * 1. Reads the existing local virtual folder skeleton and compact 128-bit `(gcid, size)` +
- *    `(parentFolderId, name, size)` fingerprints directly from SQLite.
- * 2. Streams pages from the live PikPak share via [ShareTreeDataSource] (respecting cancellation).
- * 3. Appends ONLY newly discovered files (never deleting or altering existing references so old
- *    files remain playable even if removed from the remote share).
- * 4. Lazily creates missing virtual subfolders only when at least one new file belongs there,
- *    preserving the share's relative path and avoiding double-nesting when the share has a single
- *    root folder matching [targetFolderName].
- * 5. Commits in bounded batches (`<= 1,000` ops per batch) via [AccountVaultLedger.applyLocalOpsWithReport],
- *    automatically queueing cloud replication via `VaultOpsSync`.
+ * Supports three complementary acceleration paths:
+ * 1. **Fast server-updates mode ([SyncMode.FAST_UPDATES])**: queries PikPak's native
+ *    `/share_updates/v1/review/all` feed + `ShareInfo.newIds` and walks ONLY the exact changed
+ *    folder paths (and newly created subfolders), completing in seconds even on 30k-folder shares.
+ * 2. **Scoped subfolder sync (`selectedRootFolderIds`)**: lets the user sync only chosen top-level
+ *    folders inside a massive share instead of the whole share root.
+ * 3. **Bounded-concurrency full scan ([SyncMode.FULL_SCAN])**: 6-way concurrent wave traversal
+ *    pipelined with 2,000-op SQLite batch commits via `Channel(2)`.
+ *
+ * Always append-only (existing local references remain untouched even if removed remotely) and
+ * deduplicates with a primitive 128-bit hash set (~24 bytes/file) streamed directly from SQLite.
  */
 object VaultShareIncrementalSync {
 
@@ -37,6 +39,15 @@ object VaultShareIncrementalSync {
     private const val DEFAULT_CONCURRENCY = 6
     private const val MAX_CONCURRENCY = 8
     private const val PIPELINE_CAPACITY = 2
+    private const val MAX_UPDATE_PAGES = 10
+    private const val UPDATE_PAGE_SIZE = 50
+
+    enum class SyncMode {
+        /** Queries PikPak's share update feed + `newIds` and walks only changed branches. */
+        FAST_UPDATES,
+        /** Full bounded-concurrency scan of the share (or selected top-level subfolders). */
+        FULL_SCAN,
+    }
 
     data class DetectedShareSource(
         val shareId: String,
@@ -46,6 +57,27 @@ object VaultShareIncrementalSync {
         val savedPassCode: String,
     )
 
+    data class RemoteSubfolderOption(
+        val remoteId: String,
+        val name: String,
+        val isNew: Boolean,
+        val modifiedTime: String,
+    )
+
+    data class ShareSyncProbe(
+        val shareId: String,
+        val shareTitle: String,
+        val isFollowed: Boolean,
+        val forbidFollow: Boolean,
+        val newIdsCount: Int,
+        val recentUpdatesCount: Int,
+        val pendingUpdatesSinceCursor: Int,
+        val hasCursor: Boolean,
+        val selectableSubfolders: List<RemoteSubfolderOption>,
+    ) {
+        val fastFeedAvailable: Boolean get() = recentUpdatesCount > 0 || newIdsCount > 0
+    }
+
     data class SyncProgress(
         val foldersScanned: Int,
         val filesScanned: Int,
@@ -53,11 +85,16 @@ object VaultShareIncrementalSync {
         val addedFiles: Int,
         val skippedFiles: Int,
         val currentFolderName: String,
+        val phaseLabel: String = "",
     )
 
     data class SyncOutcome(
         val shareId: String,
         val shareTitle: String,
+        val usedMode: SyncMode,
+        val serverUpdatesChecked: Int,
+        val serverUpdatesAvailable: Boolean,
+        val followedNow: Boolean,
         val foldersScanned: Int,
         val filesScanned: Int,
         val addedFolders: Int,
@@ -106,8 +143,108 @@ object VaultShareIncrementalSync {
     }
 
     /**
-     * Traverses the remote PikPak share [shareId] and incrementally adds any files not yet present
-     * under [targetFolderId] into [ledger].
+     * Lightweight pre-flight probe (2 API calls) returning top-level selectable folders, follow
+     * state, `newIds` count, and whether PikPak's fast update feed has records for [shareId].
+     */
+    suspend fun probeShareForSync(
+        ledger: AccountVaultLedger,
+        dataSource: ShareTreeDataSource,
+        targetFolderId: String,
+        targetFolderName: String,
+        shareId: String,
+        passCode: String = "",
+        sourceUrl: String = "https://mypikpak.com/s/$shareId",
+    ): Result<ShareSyncProbe> = withContext(Dispatchers.Default) {
+        runSuspendCatching {
+            val cleanShareId = shareId.trim()
+            require(cleanShareId.isNotEmpty()) { "shareId must not be blank" }
+            val cleanPassCode = passCode.trim().ifBlank {
+                ledger.getSharePassCode(cleanShareId).orEmpty().ifBlank {
+                    extractPassCodeFromUrl(sourceUrl).orEmpty()
+                }
+            }
+
+            val info = dataSource.shareInfo(cleanShareId, cleanPassCode).getOrThrow()
+            if (cleanPassCode.isNotBlank()) {
+                ledger.saveSharePassCode(cleanShareId, cleanPassCode)
+            }
+            val shareTitle = info.title.ifBlank {
+                info.files.singleOrNull()?.takeIf { it.isFolder && info.nextPageToken.isEmpty() }?.name.orEmpty()
+            }.ifBlank { cleanShareId }
+
+            // Collect top-level entries (and peel single matching root folder so user sees meaningful subfolders).
+            val rootEntries = ArrayList<FileStat>(info.files.size).apply { addAll(info.files) }
+            var nextRootToken = info.nextPageToken
+            while (nextRootToken.isNotEmpty()) {
+                currentCoroutineContext().ensureActive()
+                val page = dataSource.shareFolderPage(cleanShareId, info.passCodeToken, "", nextRootToken).getOrThrow()
+                rootEntries.addAll(page.files)
+                nextRootToken = page.nextPageToken
+            }
+
+            val topLevelEntries: List<FileStat> = if (rootEntries.size == 1 && rootEntries[0].isFolder) {
+                val singleRoot = rootEntries[0]
+                val children = ArrayList<FileStat>()
+                var token = ""
+                var first = true
+                while (first || token.isNotEmpty()) {
+                    currentCoroutineContext().ensureActive()
+                    val page = dataSource.shareFolderPage(cleanShareId, info.passCodeToken, singleRoot.id, token).getOrThrow()
+                    children.addAll(page.files)
+                    token = page.nextPageToken
+                    first = false
+                }
+                children
+            } else {
+                rootEntries
+            }
+
+            val newIdSet = info.newIds.toHashSet()
+            val folders = topLevelEntries
+                .filter { it.isFolder }
+                .map { stat ->
+                    RemoteSubfolderOption(
+                        remoteId = stat.id,
+                        name = stat.name,
+                        isNew = stat.id in newIdSet,
+                        modifiedTime = stat.modifiedTime,
+                    )
+                }
+
+            val lastCursor = ledger.getShareSyncCursor(cleanShareId, targetFolderId)
+            val updatesPage = dataSource.shareUpdatesForShare(cleanShareId, pageToken = "", pageSize = UPDATE_PAGE_SIZE).getOrNull()
+            val records = updatesPage?.records.orEmpty()
+            val pendingSinceCursor = if (lastCursor != null) {
+                records.count { it.autoId > lastCursor }
+            } else {
+                records.size
+            }
+
+            PikoLog.i(
+                TAG,
+                "Share probe: share=${maskShareId(cleanShareId)}, isFollow=${info.isFollow}, forbidFollow=${info.forbidFollow}, " +
+                    "newIds=${info.newIds.size}, updatesPageRecords=${records.size}, pendingSinceCursor=$pendingSinceCursor, " +
+                    "selectableFolders=${folders.size}",
+            )
+
+            ShareSyncProbe(
+                shareId = cleanShareId,
+                shareTitle = shareTitle,
+                isFollowed = info.isFollow,
+                forbidFollow = info.forbidFollow,
+                newIdsCount = info.newIds.size,
+                recentUpdatesCount = records.size,
+                pendingUpdatesSinceCursor = pendingSinceCursor,
+                hasCursor = lastCursor != null,
+                selectableSubfolders = folders,
+            )
+        }
+    }
+
+    /**
+     * Traverses the remote PikPak share [shareId] (via fast update feed, scoped subfolders, or
+     * bounded-concurrency full scan) and incrementally adds any files not yet present under
+     * [targetFolderId] into [ledger].
      */
     suspend fun syncShareIntoFolder(
         ledger: AccountVaultLedger,
@@ -118,11 +255,16 @@ object VaultShareIncrementalSync {
         shareId: String,
         passCode: String = "",
         sourceUrl: String = "https://mypikpak.com/s/$shareId",
+        mode: SyncMode = SyncMode.FAST_UPDATES,
+        selectedRootFolderIds: Set<String>? = null,
+        autoFollow: Boolean = false,
+        fallbackToFullScanIfNoFeed: Boolean = true,
         concurrency: Int = DEFAULT_CONCURRENCY,
         nowMs: () -> Long = { Clock.System.now().toEpochMilliseconds() },
         onProgress: (SyncProgress) -> Unit = {},
     ): Result<SyncOutcome> = withContext(Dispatchers.Default) {
         runSuspendCatching {
+            val startMark = TimeSource.Monotonic.markNow()
             val cleanShareId = shareId.trim()
             require(cleanShareId.isNotEmpty()) { "shareId must not be blank" }
             val cleanPassCode = passCode.trim().ifBlank {
@@ -141,6 +283,11 @@ object VaultShareIncrementalSync {
                 info.files.singleOrNull()?.takeIf { it.isFolder && info.nextPageToken.isEmpty() }?.name.orEmpty()
             }.ifBlank { cleanShareId }
 
+            var followedNow = false
+            if (autoFollow && !info.isFollow && !info.forbidFollow) {
+                followedNow = dataSource.followShare(cleanShareId, passCodeToken).isSuccess
+            }
+
             // 2. Build compact local dedup index directly from SQLite.
             val gcidSizeSet = CompactHash128Set()
             val folderNameSizeSet = CompactHash128Set()
@@ -157,7 +304,7 @@ object VaultShareIncrementalSync {
                     .getOrPut(f.parentFolderId) { HashMap() }[f.name] = VirtualVaultLocation.of(f.nodeId)
             }
 
-            // 3. Load all root pages so we can perform smart single-root alignment cleanly.
+            // 3. Load all root pages for single-root alignment and path resolution.
             val rootEntries = ArrayList<FileStat>(info.files.size)
             rootEntries.addAll(info.files)
             var rootNextToken = info.nextPageToken
@@ -168,31 +315,278 @@ object VaultShareIncrementalSync {
                 rootNextToken = page.nextPageToken
             }
 
-            // If the share has a single root folder matching targetFolderName (and targetFolderId does
-            // not already contain a subfolder with that same name), align that single root folder to
-            // targetFolderId directly to avoid double-nesting (`Series/Series/...`).
             val existingTopNames = childFolderByParentAndName[targetFolderId]?.keys.orEmpty()
-            val stripSingleRoot = rootEntries.size == 1 &&
-                rootEntries[0].isFolder &&
-                rootEntries[0].name == targetFolderName &&
-                rootEntries[0].name !in existingTopNames
+            val singleRootFolder = rootEntries.singleOrNull()?.takeIf { it.isFolder }
+            val stripSingleRoot = singleRootFolder != null &&
+                singleRootFolder.name == targetFolderName &&
+                singleRootFolder.name !in existingTopNames
+
+            // Memoized remote listing cache to prevent re-fetching shared prefix folders during path resolution.
+            val remoteListingCache = HashMap<String, List<FileStat>>()
+            remoteListingCache[""] = rootEntries
+
+            suspend fun listRemoteFolderAllPages(remoteFolderId: String): List<FileStat> {
+                remoteListingCache[remoteFolderId]?.let { return it }
+                val collected = ArrayList<FileStat>()
+                var nextToken = ""
+                var firstPage = true
+                while (firstPage || nextToken.isNotEmpty()) {
+                    currentCoroutineContext().ensureActive()
+                    val page = dataSource.shareFolderPage(cleanShareId, passCodeToken, remoteFolderId, nextToken).getOrThrow()
+                    collected.addAll(page.files)
+                    nextToken = page.nextPageToken
+                    firstPage = false
+                }
+                remoteListingCache[remoteFolderId] = collected
+                return collected
+            }
 
             data class RemoteFolderTask(
                 val remoteFolderId: String,
                 val relativePath: List<String>,
                 val displayName: String,
-                val preloadedEntries: List<FileStat>? = null,
+                /** When true (fast-update targeted node), descend only into new/changed child folders. */
+                val pruneUnchangedSubfolders: Boolean = false,
             )
 
             val queue = ArrayDeque<RemoteFolderTask>()
             val visitedRemoteFolders = HashSet<String>()
-            if (stripSingleRoot) {
-                val rootFolder = rootEntries[0]
-                visitedRemoteFolders.add(rootFolder.id)
-                queue.addLast(RemoteFolderTask(rootFolder.id, emptyList(), rootFolder.name))
+            val changedNodeIds = HashSet<String>().apply { addAll(info.newIds) }
+            var usedMode = mode
+            var serverUpdatesChecked = 0
+            var serverUpdatesAvailable = false
+            var highestUpdateAutoId = 0L
+
+            val hasSubfolderScope = !selectedRootFolderIds.isNullOrEmpty()
+            val effectiveBaseRemoteId = if (stripSingleRoot) singleRootFolder!!.id else ""
+
+            if (hasSubfolderScope) {
+                // User explicitly picked specific top-level subfolders to sync (fast scoped scan).
+                usedMode = SyncMode.FULL_SCAN
+                val baseEntries = if (singleRootFolder != null) {
+                    listRemoteFolderAllPages(singleRootFolder.id)
+                } else {
+                    rootEntries
+                }
+                val basePrefix = if (singleRootFolder != null && !stripSingleRoot) {
+                    listOf(singleRootFolder.name)
+                } else {
+                    emptyList()
+                }
+                for (stat in baseEntries) {
+                    if (stat.isFolder && stat.id in selectedRootFolderIds!!) {
+                        if (visitedRemoteFolders.add(stat.id)) {
+                            queue.addLast(
+                                RemoteFolderTask(
+                                    remoteFolderId = stat.id,
+                                    relativePath = basePrefix + stat.name,
+                                    displayName = stat.name,
+                                    pruneUnchangedSubfolders = false,
+                                ),
+                            )
+                        }
+                    }
+                }
+            } else if (mode == SyncMode.FAST_UPDATES) {
+                onProgress(SyncProgress(0, 0, 0, 0, 0, shareTitle, phaseLabel = "fast_probe"))
+                val lastCursor = ledger.getShareSyncCursor(cleanShareId, targetFolderId)
+                val collectedRecords = ArrayList<ShareUpdateRecord>()
+                var pageToken = ""
+                var pageIdx = 0
+                var reachedCursor = false
+                var feedCallSucceeded = false
+                while (pageIdx < MAX_UPDATE_PAGES && !reachedCursor) {
+                    currentCoroutineContext().ensureActive()
+                    val page = dataSource.shareUpdatesForShare(cleanShareId, pageToken = pageToken, pageSize = UPDATE_PAGE_SIZE).getOrNull()
+                        ?: break
+                    feedCallSucceeded = true
+                    if (page.records.isEmpty()) break
+                    for (rec in page.records) {
+                        if (rec.autoId > highestUpdateAutoId) highestUpdateAutoId = rec.autoId
+                        if (lastCursor != null && rec.autoId > 0L && rec.autoId <= lastCursor) {
+                            reachedCursor = true
+                            break
+                        }
+                        collectedRecords += rec
+                    }
+                    pageToken = page.nextPageToken
+                    pageIdx++
+                    if (pageToken.isEmpty()) break
+                }
+
+                serverUpdatesChecked = collectedRecords.size
+                val hasNewIds = info.newIds.isNotEmpty()
+                serverUpdatesAvailable = collectedRecords.isNotEmpty() || hasNewIds || (feedCallSucceeded && lastCursor != null)
+
+                for (rec in collectedRecords) {
+                    parseUpdateFileIds(rec.fileIds).forEach(changedNodeIds::add)
+                }
+
+                // Extract unique normalized candidate paths from update records (handling both full
+                // path and parent-path + leaf folderName variants returned by PikPak).
+                val uniquePathVariants = LinkedHashSet<Pair<List<String>, List<String>?>>()
+                for (rec in collectedRecords) {
+                    val base = normalizeUpdateFolderPath(rec.folderPath, rec.folderName)
+                    val cleanName = rec.folderName.trim()
+                    val withLeaf = if (cleanName.isNotEmpty() && base.isNotEmpty() && base.last() != cleanName) {
+                        base + cleanName
+                    } else {
+                        null
+                    }
+                    uniquePathVariants += (withLeaf ?: base) to (if (withLeaf != null) base else null)
+                }
+
+                // Resolve each changed path down from share root using cached prefix listings.
+                var resolvedPathCount = 0
+                var unresolvedPathCount = 0
+                val rootChildrenForMatch = rootEntries.filter { it.isFolder }
+                val rootFolderNames = rootChildrenForMatch.mapTo(HashSet()) { it.name }
+
+                suspend fun resolveAndEnqueuePath(segments: List<String>): Boolean {
+                    if (segments.isEmpty()) {
+                        if (visitedRemoteFolders.add(effectiveBaseRemoteId)) {
+                            queue.addLast(
+                                RemoteFolderTask(
+                                    remoteFolderId = effectiveBaseRemoteId,
+                                    relativePath = emptyList(),
+                                    displayName = shareTitle,
+                                    pruneUnchangedSubfolders = true,
+                                ),
+                            )
+                        }
+                        return true
+                    }
+
+                    // Try aligning path segments against share root (handles owner-prefixed paths,
+                    // root-included paths, and root-omitted paths).
+                    val candidateStarts = ArrayList<Pair<String, Pair<List<String>, List<String>>>>()
+                    // 1) Direct from share root ("")
+                    candidateStarts += "" to (emptyList<String>() to segments)
+                    // 2) Suffix starting from any segment matching a top-level root folder name
+                    for (i in 1 until segments.size) {
+                        if (segments[i] in rootFolderNames) {
+                            candidateStarts += "" to (emptyList<String>() to segments.subList(i, segments.size))
+                        }
+                    }
+                    // 3) Inside singleRootFolder if share has a single top-level root folder
+                    if (singleRootFolder != null) {
+                        val baseRel = if (stripSingleRoot) emptyList() else listOf(singleRootFolder.name)
+                        val trimmed = if (segments.firstOrNull() == singleRootFolder.name) segments.drop(1) else segments
+                        candidateStarts += singleRootFolder.id to (baseRel to trimmed)
+                    }
+
+                    for ((startRemoteId, relAndRemaining) in candidateStarts) {
+                        val (startRel, remaining) = relAndRemaining
+                        var curRemoteId = startRemoteId
+                        val curRel = ArrayList(startRel)
+                        var matched = true
+                        for (seg in remaining) {
+                            val children = listRemoteFolderAllPages(curRemoteId)
+                            val nextFolder = children.firstOrNull { it.isFolder && it.name == seg }
+                            if (nextFolder == null) {
+                                matched = false
+                                break
+                            }
+                            curRemoteId = nextFolder.id
+                            // Maintain exact local relative path aligned with stripSingleRoot.
+                            if (!(stripSingleRoot && startRemoteId == "" && curRel.isEmpty() && nextFolder.id == singleRootFolder?.id)) {
+                                curRel += nextFolder.name
+                            }
+                        }
+                        if (matched) {
+                            if (visitedRemoteFolders.add(curRemoteId)) {
+                                queue.addLast(
+                                    RemoteFolderTask(
+                                        remoteFolderId = curRemoteId,
+                                        relativePath = curRel,
+                                        displayName = curRel.lastOrNull() ?: shareTitle,
+                                        pruneUnchangedSubfolders = true,
+                                    ),
+                                )
+                            }
+                            return true
+                        }
+                    }
+                    return false
+                }
+
+                for ((primarySegs, fallbackSegs) in uniquePathVariants) {
+                    val resolved = resolveAndEnqueuePath(primarySegs) ||
+                        (fallbackSegs != null && resolveAndEnqueuePath(fallbackSegs))
+                    if (resolved) {
+                        resolvedPathCount++
+                    } else {
+                        unresolvedPathCount++
+                    }
+                }
+
+                // Also seed any top-level folders marked in ShareInfo.newIds.
+                if (hasNewIds) {
+                    val baseEntries = listRemoteFolderAllPages(effectiveBaseRemoteId)
+                    for (stat in baseEntries) {
+                        if (stat.isFolder && stat.id in info.newIds) {
+                            if (visitedRemoteFolders.add(stat.id)) {
+                                queue.addLast(
+                                    RemoteFolderTask(
+                                        remoteFolderId = stat.id,
+                                        relativePath = listOf(stat.name),
+                                        displayName = stat.name,
+                                        pruneUnchangedSubfolders = true,
+                                    ),
+                                )
+                            }
+                        } else if (!stat.isFolder && stat.id in info.newIds) {
+                            if (visitedRemoteFolders.add(effectiveBaseRemoteId)) {
+                                queue.addLast(
+                                    RemoteFolderTask(
+                                        remoteFolderId = effectiveBaseRemoteId,
+                                        relativePath = emptyList(),
+                                        displayName = shareTitle,
+                                        pruneUnchangedSubfolders = true,
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                }
+
+                PikoLog.i(
+                    TAG,
+                    "Fast-update plan: share=${maskShareId(cleanShareId)}, records=$serverUpdatesChecked, " +
+                        "uniquePaths=${uniquePathVariants.size}, resolvedPaths=$resolvedPathCount, unresolvedPaths=$unresolvedPathCount, " +
+                        "newIds=${info.newIds.size}, seededFolders=${queue.size}, cursor=$lastCursor, maxAutoId=$highestUpdateAutoId",
+                )
+
+                val shouldFallback = when {
+                    queue.isNotEmpty() -> false
+                    feedCallSucceeded && lastCursor != null && collectedRecords.isEmpty() && !hasNewIds -> false // genuinely caught up!
+                    else -> fallbackToFullScanIfNoFeed
+                }
+                if (shouldFallback) {
+                    usedMode = SyncMode.FULL_SCAN
+                    visitedRemoteFolders.clear()
+                    visitedRemoteFolders.add(effectiveBaseRemoteId)
+                    queue.addLast(
+                        RemoteFolderTask(
+                            remoteFolderId = effectiveBaseRemoteId,
+                            relativePath = emptyList(),
+                            displayName = if (stripSingleRoot) singleRootFolder!!.name else shareTitle,
+                            pruneUnchangedSubfolders = false,
+                        ),
+                    )
+                }
             } else {
-                visitedRemoteFolders.add("")
-                queue.addLast(RemoteFolderTask("", emptyList(), shareTitle, preloadedEntries = rootEntries))
+                // Explicit FULL_SCAN from aligned share root.
+                usedMode = SyncMode.FULL_SCAN
+                visitedRemoteFolders.add(effectiveBaseRemoteId)
+                queue.addLast(
+                    RemoteFolderTask(
+                        remoteFolderId = effectiveBaseRemoteId,
+                        relativePath = emptyList(),
+                        displayName = if (stripSingleRoot) singleRootFolder!!.name else shareTitle,
+                        pruneUnchangedSubfolders = false,
+                    ),
+                )
             }
 
             val canonicalSource = sourceUrl.trim().ifBlank { "https://mypikpak.com/s/$cleanShareId" }
@@ -240,15 +634,15 @@ object VaultShareIncrementalSync {
                         addedFiles = addedFiles,
                         skippedFiles = skippedFiles,
                         currentFolderName = folderName,
+                        phaseLabel = if (usedMode == SyncMode.FAST_UPDATES) "fast_sync" else "full_scan",
                     ),
                 )
             }
 
-            suspend fun fetchAllPagesOfFolder(task: RemoteFolderTask): Pair<RemoteFolderTask, List<FileStat>> {
+            suspend fun fetchTaskEntries(task: RemoteFolderTask): Pair<RemoteFolderTask, List<FileStat>> {
                 currentCoroutineContext().ensureActive()
-                if (task.preloadedEntries != null) {
-                    return task to task.preloadedEntries
-                }
+                val cached = remoteListingCache[task.remoteFolderId]
+                if (cached != null) return task to cached
                 val collected = ArrayList<FileStat>()
                 var nextToken = ""
                 var firstPage = true
@@ -296,10 +690,10 @@ object VaultShareIncrementalSync {
                         }
 
                         val fetchedWave = if (wave.size <= 1) {
-                            listOf(fetchAllPagesOfFolder(wave[0]))
+                            listOf(fetchTaskEntries(wave[0]))
                         } else {
                             wave.map { task ->
-                                async { fetchAllPagesOfFolder(task) }
+                                async { fetchTaskEntries(task) }
                             }.awaitAll()
                         }
 
@@ -312,12 +706,26 @@ object VaultShareIncrementalSync {
 
                             for (stat in entries) {
                                 if (stat.isFolder) {
-                                    if (visitedRemoteFolders.add(stat.id)) {
+                                    val shouldDescend = if (!task.pruneUnchangedSubfolders) {
+                                        true
+                                    } else {
+                                        // In fast-update mode, descend only into explicitly marked changed folders
+                                        // or brand-new folders that do not exist locally yet!
+                                        val existsLocally = existingLocalDest?.let {
+                                            childFolderByParentAndName[it]?.containsKey(stat.name) == true
+                                        } == true
+                                        (stat.id in changedNodeIds) || !existsLocally
+                                    }
+                                    if (shouldDescend && visitedRemoteFolders.add(stat.id)) {
+                                        val isBrandNewSubfolder = existingLocalDest == null ||
+                                            childFolderByParentAndName[existingLocalDest]?.containsKey(stat.name) != true
                                         queue.addLast(
                                             RemoteFolderTask(
                                                 remoteFolderId = stat.id,
                                                 relativePath = task.relativePath + stat.name,
                                                 displayName = stat.name,
+                                                // Once inside a brand-new folder, scan its entire new subtree!
+                                                pruneUnchangedSubfolders = task.pruneUnchangedSubfolders && !isBrandNewSubfolder,
                                             ),
                                         )
                                     }
@@ -379,18 +787,27 @@ object VaultShareIncrementalSync {
                 touchedFolders += writtenTouched
             }
 
+            if (highestUpdateAutoId > 0L && !hasSubfolderScope) {
+                ledger.saveShareSyncCursor(cleanShareId, targetFolderId, highestUpdateAutoId)
+            }
+
             reportProgress(shareTitle)
 
             PikoLog.i(
                 TAG,
-                "Incremental share sync finished: share=${maskShareId(cleanShareId)}, foldersScanned=$foldersScanned, " +
-                    "filesScanned=$filesScanned, addedFiles=$addedFiles, addedFolders=$addedFolders, " +
-                    "skippedFiles=$skippedFiles, batches=$batchesCommitted",
+                "Incremental share sync finished: share=${maskShareId(cleanShareId)}, mode=$usedMode, " +
+                    "updatesChecked=$serverUpdatesChecked, foldersScanned=$foldersScanned, filesScanned=$filesScanned, " +
+                    "addedFiles=$addedFiles, addedFolders=$addedFolders, skippedFiles=$skippedFiles, " +
+                    "batches=$batchesCommitted, elapsedMs=${startMark.elapsedNow().inWholeMilliseconds}",
             )
 
             SyncOutcome(
                 shareId = cleanShareId,
                 shareTitle = shareTitle,
+                usedMode = usedMode,
+                serverUpdatesChecked = serverUpdatesChecked,
+                serverUpdatesAvailable = serverUpdatesAvailable,
+                followedNow = followedNow,
                 foldersScanned = foldersScanned,
                 filesScanned = filesScanned,
                 addedFolders = addedFolders,
@@ -400,6 +817,26 @@ object VaultShareIncrementalSync {
                 touchedFolders = touchedFolders,
             )
         }
+    }
+
+    internal fun normalizeUpdateFolderPath(folderPath: String, folderName: String): List<String> {
+        val rawPath = folderPath.trim().replace('\\', '/')
+        val segs = rawPath.split('/').map { it.trim() }.filter { it.isNotEmpty() }.toMutableList()
+        val cleanName = folderName.trim()
+        if (cleanName.isNotEmpty() && segs.lastOrNull() != cleanName) {
+            // PikPak sometimes sets folderPath to the parent path and folderName to the leaf folder.
+            if (segs.isEmpty()) segs += cleanName
+        }
+        return segs
+    }
+
+    internal fun parseUpdateFileIds(raw: String): List<String> {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        val unwrapped = trimmed.removePrefix("[").removeSuffix("]")
+        return unwrapped.split(',', ';', ' ')
+            .map { it.trim().trim('"', '\'') }
+            .filter { it.isNotEmpty() }
     }
 
     internal fun extractPassCodeFromUrl(url: String): String? {
@@ -431,7 +868,6 @@ object VaultShareIncrementalSync {
             h2 = ((h2 shl 7) or (h2 ushr 57)) xor (c * -7046029254386353131L)
             h2 *= 0x517CC1B727220A95L
         }
-        // Avoid (0L, 0L) sentinel used for empty slots in CompactHash128Set.
         if (h1 == 0L && h2 == 0L) h1 = 1L
         return Hash128(h1, h2)
     }

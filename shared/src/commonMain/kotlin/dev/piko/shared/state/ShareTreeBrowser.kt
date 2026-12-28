@@ -22,6 +22,8 @@ import io.github.nihildigit.pikpak.ResolvedFile
 import io.github.nihildigit.pikpak.ShareFollowResult
 import io.github.nihildigit.pikpak.ShareFolderPage
 import io.github.nihildigit.pikpak.ShareInfo
+import io.github.nihildigit.pikpak.ShareNewTag
+import io.github.nihildigit.pikpak.ShareUpdateListPage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -223,6 +225,16 @@ interface ShareTreeDataSource {
 
     suspend fun unfollowShare(shareId: String): Result<Unit> =
         Result.failure(UnsupportedOperationException("unfollowShare not implemented"))
+
+    suspend fun shareUpdatesForShare(
+        shareId: String,
+        pageToken: String = "",
+        pageSize: Int = 50,
+    ): Result<ShareUpdateListPage> =
+        Result.failure(UnsupportedOperationException("shareUpdatesForShare not implemented"))
+
+    suspend fun shareNewTag(shareId: String): Result<ShareNewTag> =
+        Result.failure(UnsupportedOperationException("shareNewTag not implemented"))
 }
 
 fun PikoDriveRepository.asShareTreeDataSource(): ShareTreeDataSource = object : ShareTreeDataSource {
@@ -254,6 +266,16 @@ fun PikoDriveRepository.asShareTreeDataSource(): ShareTreeDataSource = object : 
 
     override suspend fun unfollowShare(shareId: String): Result<Unit> =
         this@asShareTreeDataSource.unfollowShare(shareId)
+
+    override suspend fun shareUpdatesForShare(
+        shareId: String,
+        pageToken: String,
+        pageSize: Int,
+    ): Result<ShareUpdateListPage> =
+        this@asShareTreeDataSource.shareUpdatesForShare(shareId, pageToken, pageSize)
+
+    override suspend fun shareNewTag(shareId: String): Result<ShareNewTag> =
+        this@asShareTreeDataSource.shareNewTag(shareId)
 }
 
 enum class ShareNodeCheckState {
