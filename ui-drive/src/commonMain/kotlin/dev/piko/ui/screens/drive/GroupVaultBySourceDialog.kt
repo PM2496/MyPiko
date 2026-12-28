@@ -146,24 +146,39 @@ internal fun GroupVaultBySourceDialog(
                         Text(hint, style = MaterialTheme.typography.bodyMedium)
                     }
                     else -> {
-                        Text(
-                            tr(
-                                "检测到 ${currentPlan.groups.size} 个不同来源链接（共 ${currentPlan.totalFilesAffected} 个引用文件）：" +
-                                    "将整棵移动 ${currentPlan.wholeFoldersToMove} 个单源目录" +
-                                    (if (currentPlan.mixedFoldersToSplit > 0) "、拆分 ${currentPlan.mixedFoldersToSplit} 个多链混合目录" else "") +
-                                    (if (currentPlan.looseFilesToMove > 0) "、归类 ${currentPlan.looseFilesToMove} 个散落文件" else "") +
-                                    "。仅调整虚拟引用结构，不消耗云端空间，并自动跨端同步。",
-                                "Found ${currentPlan.groups.size} distinct source links (${currentPlan.totalFilesAffected} files): " +
-                                    "${currentPlan.wholeFoldersToMove} folders to move" +
-                                    (if (currentPlan.mixedFoldersToSplit > 0) ", ${currentPlan.mixedFoldersToSplit} mixed folders to split" else "") +
-                                    (if (currentPlan.looseFilesToMove > 0) ", ${currentPlan.looseFilesToMove} loose files" else "") +
-                                    ". Pure metadata operation; uses zero cloud quota and syncs across devices.",
-                                "${currentPlan.groups.size} 件の異なるリンク（計 ${currentPlan.totalFilesAffected} ファイル）を検出しました。",
-                                "서로 다른 출처 링크 ${currentPlan.groups.size}개(총 ${currentPlan.totalFilesAffected}개 파일)를 찾았습니다.",
-                                "偵測到 ${currentPlan.groups.size} 個不同來源連結（共 ${currentPlan.totalFilesAffected} 個引用檔案）：僅調整虛擬引用結構，不消耗雲端空間，並自動跨端同步。",
-                            ),
-                            style = MaterialTheme.typography.bodySmall,
-                        )
+                        if (currentPlan.groups.isEmpty() && currentPlan.emptyDuplicateShellCount > 0) {
+                            Text(
+                                tr(
+                                    "检测到 ${currentPlan.emptyDuplicateShellCount} 个重复的空分组目录（不含任何文件），点击确定将自动清理并同步到其他设备。",
+                                    "Found ${currentPlan.emptyDuplicateShellCount} empty duplicate group folder(s) containing no files; confirm to prune and sync.",
+                                    "空の重複グループフォルダー ${currentPlan.emptyDuplicateShellCount} 件を検出しました。確定すると自動削除されます。",
+                                    "파일이 없는 중복 빈 그룹 폴더 ${currentPlan.emptyDuplicateShellCount}개를 찾았습니다. 확인 시 정리됩니다.",
+                                    "偵測到 ${currentPlan.emptyDuplicateShellCount} 個重複的空分組目錄（不含任何檔案），點擊確定將自動清理。",
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        } else {
+                            Text(
+                                tr(
+                                    "检测到 ${currentPlan.groups.size} 个不同来源链接（共 ${currentPlan.totalFilesAffected} 个引用文件）：" +
+                                        "将整棵移动 ${currentPlan.wholeFoldersToMove} 个单源目录" +
+                                        (if (currentPlan.mixedFoldersToSplit > 0) "、拆分 ${currentPlan.mixedFoldersToSplit} 个多链混合目录" else "") +
+                                        (if (currentPlan.looseFilesToMove > 0) "、归类 ${currentPlan.looseFilesToMove} 个散落文件" else "") +
+                                        (if (currentPlan.emptyDuplicateShellCount > 0) "、清理 ${currentPlan.emptyDuplicateShellCount} 个重复空目录" else "") +
+                                        "。仅调整虚拟引用结构，不消耗云端空间，并自动跨端同步。",
+                                    "Found ${currentPlan.groups.size} distinct source links (${currentPlan.totalFilesAffected} files): " +
+                                        "${currentPlan.wholeFoldersToMove} folders to move" +
+                                        (if (currentPlan.mixedFoldersToSplit > 0) ", ${currentPlan.mixedFoldersToSplit} mixed folders to split" else "") +
+                                        (if (currentPlan.looseFilesToMove > 0) ", ${currentPlan.looseFilesToMove} loose files" else "") +
+                                        (if (currentPlan.emptyDuplicateShellCount > 0) ", ${currentPlan.emptyDuplicateShellCount} empty duplicates to prune" else "") +
+                                        ". Pure metadata operation; uses zero cloud quota and syncs across devices.",
+                                    "${currentPlan.groups.size} 件の異なるリンク（計 ${currentPlan.totalFilesAffected} ファイル）を検出しました。",
+                                    "서로 다른 출처 링크 ${currentPlan.groups.size}개(총 ${currentPlan.totalFilesAffected}개 파일)를 찾았습니다.",
+                                    "偵測到 ${currentPlan.groups.size} 個不同來源連結（共 ${currentPlan.totalFilesAffected} 個引用檔案）：僅調整虛擬引用結構，不消耗雲端空間，並自動跨端同步。",
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
 
                         if (currentPlan.unsourcedFileCount > 0) {
                             Text(

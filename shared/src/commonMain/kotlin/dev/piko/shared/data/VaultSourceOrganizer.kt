@@ -42,11 +42,12 @@ object VaultSourceOrganizer {
         val totalFilesAffected: Int,
         val unsourcedFileCount: Int,
         val alreadyOrganizedFolderCount: Int,
+        val emptyDuplicateShellCount: Int = 0,
         internal val moves: List<PlannedVaultMove>,
         internal val mixedShellIdsToPrune: List<String>,
         internal val existingDirectFolderByName: Map<String, String>, // name -> nodeId
     ) {
-        val canExecute: Boolean get() = moves.isNotEmpty()
+        val canExecute: Boolean get() = moves.isNotEmpty() || mixedShellIdsToPrune.isNotEmpty()
     }
 
     data class SourceGroupOutcome(
@@ -184,9 +185,20 @@ object VaultSourceOrganizer {
         }
 
         val directFolders = childFoldersByParent[parentFolderId].orEmpty()
+        // When duplicate sibling folders share the same name (e.g. concurrent multi-device grouping),
+        // prefer the non-empty folder as the canonical target instead of an empty duplicate shell.
         val existingDirectFolderByName = LinkedHashMap<String, String>()
+        val existingDirectFolderHasContent = HashMap<String, Boolean>()
         for (df in directFolders) {
-            existingDirectFolderByName.putIfAbsent(df.name, df.nodeId)
+            val vId = VirtualVaultLocation.of(df.nodeId)
+            val hasContent = subtreeNormCounts[vId].orEmpty().isNotEmpty() ||
+                (subtreeUnsourcedCounts[vId] ?: 0) > 0 ||
+                childFoldersByParent[vId].orEmpty().isNotEmpty()
+            val prevHasContent = existingDirectFolderHasContent[df.name]
+            if (prevHasContent == null || (!prevHasContent && hasContent)) {
+                existingDirectFolderByName[df.name] = df.nodeId
+                existingDirectFolderHasContent[df.name] = hasContent
+            }
         }
 
         val moves = ArrayList<PlannedVaultMove>()
@@ -263,18 +275,33 @@ object VaultSourceOrganizer {
         }
 
         // Inspect direct virtual folders under parentFolderId.
+        val targetGroupNames = groupNameByKey.values.toHashSet()
+        var emptyDuplicateShellCount = 0
         for (folder in directFolders) {
             val vId = VirtualVaultLocation.of(folder.nodeId)
             val sources = subtreeNormCounts[vId].orEmpty()
             val unsourced = subtreeUnsourcedCounts[vId] ?: 0
             when {
-                sources.isEmpty() -> Unit // Empty or unsourced-only folder; leave untouched.
+                sources.isEmpty() -> {
+                    // Empty duplicate shell of an existing group folder (e.g. created concurrently on
+                    // two devices before VaultOpsSync converged): prune only if strictly empty (0 files,
+                    // 0 subfolders) and another canonical sibling with the exact same group name exists.
+                    val isCompletelyEmpty = unsourced == 0 && childFoldersByParent[vId].orEmpty().isEmpty()
+                    val canonicalId = existingDirectFolderByName[folder.name]
+                    if (isCompletelyEmpty && folder.name in targetGroupNames && canonicalId != null && canonicalId != folder.nodeId) {
+                        mixedShellIds += folder.nodeId
+                        emptyDuplicateShellCount++
+                    }
+                }
                 sources.size == 1 && unsourced == 0 -> {
                     val key = sources.keys.single()
                     val groupName = groupNameByKey.getValue(key)
-                    if (folder.name == groupName) {
-                        // Already wrapped in the target group folder — skip idempotently!
+                    if (folder.name == groupName && existingDirectFolderByName[groupName] == folder.nodeId) {
+                        // Already wrapped in the canonical target group folder — skip idempotently!
                         alreadyOrganizedFolderCount++
+                    } else if (folder.name == groupName) {
+                        // Non-empty duplicate with the exact same group name: merge its children into canonical folder.
+                        planMixedFolder(folder, emptyList())
                     } else {
                         val fileCount = sources.getValue(key)
                         moves += PlannedVaultMove.WholeFolder(
@@ -341,6 +368,7 @@ object VaultSourceOrganizer {
             totalFilesAffected = previewFileCounts.values.sum(),
             unsourcedFileCount = totalUnsourced,
             alreadyOrganizedFolderCount = alreadyOrganizedFolderCount,
+            emptyDuplicateShellCount = emptyDuplicateShellCount,
             moves = moves,
             mixedShellIdsToPrune = mixedShellIds,
             existingDirectFolderByName = existingDirectFolderByName,

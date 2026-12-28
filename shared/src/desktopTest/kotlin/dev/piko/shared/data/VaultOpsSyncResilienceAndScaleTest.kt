@@ -1476,6 +1476,28 @@ class VaultOpsSyncResilienceAndScaleTest {
                 cloudPayload = """{"version":99,"cursors":{"SH1:vdir:f1":999}}"""
                 assertTrue(syncA.syncNow())
                 assertTrue(cloudPayload!!.contains("\"version\":99"))
+
+                // Verify empty virtual folders are NOT reported as gone, and VaultSourceOrganizer prunes
+                // empty duplicate group shells while preserving the canonical non-empty sibling.
+                val anchor = server.addFolder("PackFromShared")
+                val shareIdDup = "VOH96DupTest01"
+                val groupFolderName = VaultSourceOrganizer.normalizeSourceLink("https://mypikpak.com/s/$shareIdDup").baseName
+                ledgerA.applyLocalOps(
+                    acct,
+                    listOf(
+                        VaultOp.UpsertFolder("dupEmpty", anchor.id, groupFolderName, 10L),
+                        VaultOp.UpsertFolder("dupReal", anchor.id, groupFolderName, 20L),
+                        VaultOp.UpsertFile("fReal1", "vdir:dupReal", "clip.mp4", 1024L, "GCID_DUP_1", "https://mypikpak.com/s/$shareIdDup", createdAt = 30L),
+                    ),
+                    nowMs = 40L,
+                ).getOrThrow()
+                assertFalse(repoA.isFolderGone("vdir:dupEmpty"), "Empty active virtual folder must not be reported as gone")
+                val dupPlan = VaultSourceOrganizer.planGroupBySource(ledgerA, anchor.id)
+                assertEquals(1, dupPlan.emptyDuplicateShellCount)
+                assertTrue(dupPlan.canExecute)
+                VaultSourceOrganizer.executeGroupBySource(ledgerA, acct, dupPlan, nowMs = 50L).getOrThrow()
+                assertTrue(repoA.isFolderGone("vdir:dupEmpty"), "Deleted duplicate shell should now be reported as gone")
+                assertFalse(repoA.isFolderGone("vdir:dupReal"), "Canonical non-empty group folder must remain active")
             } finally {
                 repoA.durableStore?.close()
                 repoB.durableStore?.close()

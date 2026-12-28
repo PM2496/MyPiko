@@ -816,13 +816,18 @@ internal class FolderIndexCoordinator(
         }
     }
 
-    suspend fun isFolderGone(folderId: String): Boolean =
-        getFileDetail(folderId).fold(onSuccess = { it.trashed }, onFailure = { it is PikPakException }).also { gone ->
+    suspend fun isFolderGone(folderId: String): Boolean {
+        if (LocalLocation.isLocal(folderId)) return false
+        if (VirtualVaultLocation.isVirtualFolder(folderId)) {
+            return ctx.vaultLedger?.hasVirtualFolder(folderId) != true
+        }
+        return getFileDetail(folderId).fold(onSuccess = { it.trashed }, onFailure = { it is PikPakException }).also { gone ->
             if (gone) {
                 driveTreeIndex.applyChange(DriveChange.Trashed(listOf(folderId), null))
                 if (driveTreeIndex.isComplete) requestTreeRebuild()
             }
         }
+    }
 
     suspend fun warmDriveTree(): Result<Unit> = withContext(Dispatchers.Default) {
         runSuspendCatching { ensureTreeSync(ctx.requireClient()).await() }

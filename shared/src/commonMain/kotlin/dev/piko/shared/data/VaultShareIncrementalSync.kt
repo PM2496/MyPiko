@@ -352,26 +352,45 @@ object VaultShareIncrementalSync {
                 parentByVirtualId[vId] = f.parentFolderId
             }
 
+            // If targetFolderId already contains a source-grouped subfolder for this share (e.g.
+            // "分享-<shareId>" / "Share-<shareId>" created by "Group by source link"), land new
+            // folders directly inside it so repeated syncs never scatter folders outside their group!
+            val directTargetChildren = folders.filter { it.parentFolderId == targetFolderId }
+            val existingGroupRootId: String = run {
+                val matchingGroups = directTargetChildren.filter { child ->
+                    child.name.endsWith("-$cleanShareId") || child.name == cleanShareId
+                }
+                val chosen = matchingGroups.firstOrNull { child ->
+                    val vId = VirtualVaultLocation.of(child.nodeId)
+                    childFolderByParentAndName[vId]?.isNotEmpty() == true
+                } ?: matchingGroups.firstOrNull()
+                chosen?.let { VirtualVaultLocation.of(it.nodeId) } ?: targetFolderId
+            }
+
             /**
              * Resolves a remote relative path against the local vault tree under [targetFolderId].
-             * Handles exact matches, single-root flattened layouts, and reorganized subtrees (e.g.
-             * after "Group by source link") so updates land in existing folders and avoid duplicate
+             * Checks [existingGroupRootId] first, then [targetFolderId], single-root flattened layouts,
+             * and reorganized subtrees so updates land in existing folders and avoid duplicate
              * folder creation or unnecessary recursive subfolder crawls.
              */
             fun resolveExistingLocalDest(relativePath: List<String>): String? {
-                if (relativePath.isEmpty()) return targetFolderId
-                var exact: String? = targetFolderId
-                for (segment in relativePath) {
-                    exact = exact?.let { childFolderByParentAndName[it]?.get(segment) }
-                }
-                if (exact != null) return exact
-
-                if (relativePath.size >= 2) {
-                    var droppedFirst: String? = targetFolderId
-                    for (i in 1 until relativePath.size) {
-                        droppedFirst = droppedFirst?.let { childFolderByParentAndName[it]?.get(relativePath[i]) }
+                if (relativePath.isEmpty()) return existingGroupRootId
+                fun walkFrom(baseId: String, startIdx: Int): String? {
+                    var cur: String? = baseId
+                    for (i in startIdx until relativePath.size) {
+                        cur = cur?.let { childFolderByParentAndName[it]?.get(relativePath[i]) }
                     }
-                    if (droppedFirst != null) return droppedFirst
+                    return cur
+                }
+                if (existingGroupRootId != targetFolderId) {
+                    walkFrom(existingGroupRootId, 0)?.let { return it }
+                    if (relativePath.size >= 2) {
+                        walkFrom(existingGroupRootId, 1)?.let { return it }
+                    }
+                }
+                walkFrom(targetFolderId, 0)?.let { return it }
+                if (relativePath.size >= 2) {
+                    walkFrom(targetFolderId, 1)?.let { return it }
                 }
 
                 val leafName = relativePath.last()
@@ -918,7 +937,7 @@ object VaultShareIncrementalSync {
             }
 
             fun ensureLocalFolderPath(relativePath: List<String>): String {
-                var currentParent = targetFolderId
+                var currentParent = existingGroupRootId
                 for (segment in relativePath) {
                     val children = childFolderByParentAndName.getOrPut(currentParent) { HashMap() }
                     val existing = children[segment]
