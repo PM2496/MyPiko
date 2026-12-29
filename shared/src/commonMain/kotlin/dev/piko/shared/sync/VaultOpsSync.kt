@@ -212,6 +212,7 @@ class VaultOpsSync(
         var totalPromoted = 0
         var totalChunksCommitted = 0
         var candidatesCount = 0
+        val duplicateCoveredOps = ArrayList<Pair<String, String>>()
 
         if (folderId != null) {
             val listMark = TimeSource.Monotonic.markNow()
@@ -367,6 +368,22 @@ class VaultOpsSync(
                             val innerAlreadyKnown = decoded.batchId in knownIds
                             if (!innerAlreadyKnown) {
                                 hadPullGap = true
+                            } else {
+                                val isDuplicateRename =
+                                    remoteFile.name.startsWith("$FILE_PREFIX${decoded.batchId}(") &&
+                                        remoteFile.name.endsWith(")$FILE_SUFFIX")
+                                if (isDuplicateRename) {
+                                    val recomputed = AccountVaultLedger.computeBatchDigest(
+                                        decoded.actorId,
+                                        decoded.actorSeq,
+                                        decoded.logicalClock,
+                                        decoded.parents,
+                                        decoded.ops,
+                                    )
+                                    if (recomputed.equals(decoded.digest, ignoreCase = true)) {
+                                        duplicateCoveredOps += remoteFile.id to decoded.batchId
+                                    }
+                                }
                             }
                             PikoLog.w(TAG, "Ignoring vault-op batch with filename/payload batchId mismatch (known=$innerAlreadyKnown, size=${bytes.size})")
                             continue
@@ -411,7 +428,8 @@ class VaultOpsSync(
                         }
                     }
                 }
-            } else if (ledger.hasUnmaterializedBatches(account)) {
+            }
+            if (totalChunksCommitted == 0 && ledger.hasUnmaterializedBatches(account)) {
                 val stats = ledger.applyRemoteBatchesWithStats(account, emptyList()).getOrThrow()
                 totalPromoted += stats.promotedCount
                 if (stats.touchedFolders.isNotEmpty() && clients.currentClient.value === boundClient) {
@@ -507,9 +525,14 @@ class VaultOpsSync(
             ledger.notifyCursorsReadyForSync(account)
         }
 
-        // 3. Streaming history compaction behind verified COMPLETE snapshot (disk-backed, O(1) heap).
+        // 3. Idempotently prune obsolete remote op-batches and verified-covered peer snapshots
+        //    already superseded by a confirmed COMPLETE canonical snapshot on remote, then run
+        //    streaming history compaction if thresholds are met.
         val activeFolderId = folderId ?: dev.piko.shared.util.withPikoLock(folderMapLock) { vaultOpsFolderByAccount[account] }
         if (!hadPullGap && activeFolderId != null) {
+            if (remoteListing.isNotEmpty()) {
+                pruneRedundantRemoteHistory(boundClient, remoteListing, ledger, duplicateCoveredOps, round)
+            }
             maybeCompactHistory(boundClient, activeFolderId, ledger, round)
         }
 
@@ -546,6 +569,74 @@ class VaultOpsSync(
             recomputed.equals(expected.digest, ignoreCase = true)
     }
 
+    /**
+     * Safely and idempotently removes remote `vault-op-*.json` files and older snapshots that are
+     * already provably superseded by a COMPLETE canonical snapshot currently present in
+     * [remoteListing]. Recovers cleanly from any previously interrupted compaction cleanup without
+     * re-uploading or re-downloading giant snapshots.
+     */
+    private suspend fun pruneRedundantRemoteHistory(
+        boundClient: PikPakClient,
+        remoteListing: List<FileStat>,
+        ledger: AccountVaultLedger,
+        duplicateCoveredOps: List<Pair<String, String>>,
+        round: Long,
+    ) {
+        val account = boundClient.account
+        val meta = ledger.checkpointMeta(account) ?: return
+        val canonicalName = snapshotFileName(meta.logicalClock, meta.actorId, meta.digest)
+        val completeSnapshots = remoteListing.filter {
+            !it.isFolder && !it.trashed && it.phase == TaskPhase.COMPLETE &&
+                it.name.startsWith(SNAPSHOT_PREFIX) && it.name.endsWith(FILE_SUFFIX)
+        }
+        val canonicalSnap = completeSnapshots.firstOrNull {
+            it.name == canonicalName && it.sizeBytes > 0L
+        } ?: return
+
+        val obsoleteIds = LinkedHashSet<String>()
+        var obsoleteSnapCount = 0
+        for (other in completeSnapshots) {
+            if (other.id == canonicalSnap.id || other.name == canonicalSnap.name) continue
+            if (ledger.isSnapshotProvenCoveredByCurrentCheckpoint(account, other.name)) {
+                obsoleteIds += other.id
+                obsoleteSnapCount++
+            }
+        }
+
+        val coveredSet = meta.coveredBatchIds.toHashSet()
+        val leafSet = meta.leafBatchIds.toHashSet()
+        var obsoleteOpCount = 0
+        for (stat in remoteListing) {
+            if (stat.isFolder || stat.trashed || stat.phase != TaskPhase.COMPLETE) continue
+            if (stat.name.startsWith(FILE_PREFIX) && stat.name.endsWith(FILE_SUFFIX)) {
+                val bId = batchIdFromFileName(stat.name)
+                if (bId in coveredSet && bId !in leafSet) {
+                    if (obsoleteIds.add(stat.id)) obsoleteOpCount++
+                }
+            }
+        }
+        for ((dupFileId, innerBatchId) in duplicateCoveredOps) {
+            if (innerBatchId in coveredSet && innerBatchId !in leafSet) {
+                if (obsoleteIds.add(dupFileId)) obsoleteOpCount++
+            }
+        }
+
+        if (obsoleteIds.isEmpty()) return
+        val idList = obsoleteIds.toList()
+        var deletedCount = 0
+        idList.chunked(REMOTE_DELETE_BATCH_SIZE).forEach { batch ->
+            if (clients.currentClient.value !== boundClient) return@forEach
+            val res = runSuspendCatching { boundClient.batchDelete(batch) }
+                .logFailure(TAG, "Failed to prune redundant vault-ops files (chunkSize=${batch.size})")
+            if (res.isSuccess) deletedCount += batch.size
+        }
+        PikoLog.i(
+            TAG,
+            "VaultOpsSync[#$round] pruned redundant remote history behind $canonicalName: " +
+                "obsoleteSnapshots=$obsoleteSnapCount, obsoleteOps=$obsoleteOpCount, deleted=$deletedCount/${idList.size}",
+        )
+    }
+
     private suspend fun maybeCompactHistory(
         boundClient: PikPakClient,
         folderId: String,
@@ -553,19 +644,20 @@ class VaultOpsSync(
         round: Long,
     ) {
         val account = boundClient.account
+        val activeNodes = ledger.diagnosticsSnapshot(account)?.activeNodeCount ?: 0
+        val effectiveThreshold = effectiveCompactionThreshold(compactionThreshold, activeNodes)
         val compactMark = TimeSource.Monotonic.markNow()
         val tmpOut = newTempSnapshotPath("export")
         try {
             val exported = ledger.exportCheckpointSnapshotToFile(
                 account = account,
                 destPath = tmpOut,
-                minSyncedBatches = compactionThreshold,
+                minSyncedBatches = effectiveThreshold,
                 maxNodes = maxCompactionNodes ?: Int.MAX_VALUE,
             ) ?: return
             val (meta, snapSizeBytes) = exported
             requireBoundClient(boundClient)
-            val paddedClock = meta.logicalClock.toString().padStart(16, '0')
-            val snapName = "$SNAPSHOT_PREFIX$paddedClock-${meta.actorId}-${meta.digest.take(12)}$FILE_SUFFIX"
+            val snapName = snapshotFileName(meta.logicalClock, meta.actorId, meta.digest)
             val uploadedId = uploadRemoteFile(boundClient, folderId, snapName, tmpOut, snapSizeBytes)
                 .logFailure(TAG, "Failed to upload streaming vault snapshot (bytes=$snapSizeBytes)")
                 .getOrNull() ?: return
@@ -593,10 +685,18 @@ class VaultOpsSync(
             if (canonicalSnap.id != confirmedSnap.id) return
 
             val coveredSet = meta.coveredBatchIds.toHashSet()
-            // Stream-verify any older peer snapshots via disk temp file so verification also runs in O(1) heap.
+            // Fast-path: older snapshots already applied & verified into our monotonically growing
+            // checkpoint are provably strictly covered without re-downloading hundreds of MB.
+            // Any newly observed concurrent peer snapshot is still stream-verified on disk in O(1) heap.
             val obsoleteSnapshots = ArrayList<String>()
             for (other in completeSnapshots) {
                 if (other.id == confirmedSnap.id) continue
+                if (other.name != confirmedSnap.name &&
+                    ledger.isSnapshotProvenCoveredByCurrentCheckpoint(account, other.name)
+                ) {
+                    obsoleteSnapshots += other.id
+                    continue
+                }
                 val tmpPeer = newTempSnapshotPath("peer")
                 try {
                     val peerSize = downloadRemoteToFile(boundClient, other.id, tmpPeer).getOrNull() ?: return
@@ -759,6 +859,9 @@ class VaultOpsSync(
     private fun batchIdFromFileName(name: String): String =
         name.removePrefix(FILE_PREFIX).removeSuffix(FILE_SUFFIX)
 
+    private fun snapshotFileName(logicalClock: Long, actorId: String, digest: String): String =
+        "$SNAPSHOT_PREFIX${logicalClock.toString().padStart(16, '0')}-$actorId-${digest.take(12)}$FILE_SUFFIX"
+
     private fun parseSnapshotFileName(name: String): SnapshotFileKey? {
         if (!name.startsWith(SNAPSHOT_PREFIX) || !name.endsWith(FILE_SUFFIX)) return null
         val body = name.removePrefix(SNAPSHOT_PREFIX).removeSuffix(FILE_SUFFIX)
@@ -810,5 +913,20 @@ class VaultOpsSync(
         private const val PROGRESS_LOG_CHUNK_INTERVAL = 10
         private const val MAX_AUTO_RETRIES = 3
         private const val TAG = "VaultOpsSync"
+
+        /**
+         * Adapts the default compaction batch threshold for large reference libraries so multi-million-node
+         * vaults (~800 MB snapshots) do not rewrite & re-upload a full snapshot every 64 tiny batches.
+         * Explicit non-default thresholds (e.g. tests) are respected verbatim.
+         */
+        internal fun effectiveCompactionThreshold(baseThreshold: Int, activeNodeCount: Int): Int {
+            if (baseThreshold != DEFAULT_COMPACTION_THRESHOLD) return baseThreshold
+            return when {
+                activeNodeCount >= 1_000_000 -> 512
+                activeNodeCount >= 250_000 -> 256
+                activeNodeCount >= 50_000 -> 128
+                else -> baseThreshold
+            }
+        }
     }
 }

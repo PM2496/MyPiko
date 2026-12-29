@@ -2,6 +2,7 @@ package dev.piko.shared.media.storyboard
 
 import dev.piko.shared.media.PlayableMediaInfo
 import dev.piko.shared.media.PlayableMediaKind
+import dev.piko.shared.media.effectiveResolutionHeight
 import io.github.nihildigit.pikpak.MediaVariant
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -195,8 +196,9 @@ object StoryboardSourceResolver {
             val height = eligibleHeightOrNull(variant, unreadableMediaIds) ?: return@mapNotNull null
             variant to height
         }
-        val (best, bestHeight) = eligible.minByOrNull { (_, h) -> h } ?: return null
-        val bestWidth = best.video?.width?.takeIf { it > 0 } ?: ((bestHeight * 16) / 9)
+        val (best, bestEffectiveHeight) = eligible.minByOrNull { (_, h) -> h } ?: return null
+        val bestWidth = best.video?.width?.takeIf { it > 0 } ?: ((bestEffectiveHeight * 16) / 9)
+        val bestHeight = best.video?.height?.takeIf { it > 0 } ?: bestEffectiveHeight
         return StoryboardSource(
             fileId = mediaInfo.fileId,
             gcid = mediaInfo.gcid,
@@ -214,7 +216,7 @@ object StoryboardSourceResolver {
         if (variant.video == null) return null
         if (variant.link.url.isBlank()) return null
         if (variant.mediaId.isBlank() || variant.mediaId in unreadableMediaIds) return null
-        val height = variant.video?.height?.takeIf { it > 0 }
+        val height = variant.effectiveResolutionHeight().takeIf { it > 0 }
             ?: parseHeight(variant.resolutionName)
             ?: parseHeight(variant.mediaName)
             ?: return null

@@ -107,6 +107,43 @@ class StoryboardPlannerAndCacheTest {
                 unreadableMediaIds = setOf("m360", "m480"),
             ),
         )
+
+        // 6. 竖屏 480×852（短边 <= 480）应允许，竖屏 720×1280（短边 720 > 480）应禁止
+        val portraitVariants = listOf(
+            MediaVariant(
+                mediaId = "orig",
+                mediaName = "Original",
+                resolutionName = "Original",
+                video = VideoInfo(width = 1080, height = 1920, duration = 600L),
+                link = DownloadLink(url = "https://cdn.example/orig.mp4"),
+                isOrigin = true,
+            ),
+            MediaVariant(
+                mediaId = "m720p",
+                mediaName = "480P",
+                resolutionName = "480P",
+                video = VideoInfo(width = 720, height = 1280, duration = 600L),
+                link = DownloadLink(url = "https://cdn.example/m720p.ts"),
+                isOrigin = false,
+            ),
+            MediaVariant(
+                mediaId = "m480p",
+                mediaName = "480P",
+                resolutionName = "480P",
+                video = VideoInfo(width = 480, height = 852, duration = 600L),
+                link = DownloadLink(url = "https://cdn.example/m480p.ts"),
+                isOrigin = false,
+            ),
+        )
+        val portraitResolved = StoryboardSourceResolver.resolve(
+            isLocalPlayback = false,
+            mediaInfo = mediaInfo(portraitVariants),
+            durationMillis = 600_000L,
+        )
+        assertNotNull(portraitResolved)
+        assertEquals("m480p", portraitResolved.mediaId)
+        assertEquals(480, portraitResolved.width)
+        assertEquals(852, portraitResolved.height)
     }
 
     @Test

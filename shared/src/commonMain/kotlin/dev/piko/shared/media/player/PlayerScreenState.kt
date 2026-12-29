@@ -23,6 +23,7 @@ import dev.piko.shared.media.PlayableMediaKind
 import dev.piko.shared.media.PreparedPlayback
 import dev.piko.shared.media.RandomAccessMediaSource
 import dev.piko.shared.media.bestTranscodeName
+import dev.piko.shared.media.effectiveResolutionHeight
 import dev.piko.shared.media.transcodeName
 import dev.piko.shared.media.proxy.ProxyStream
 import dev.piko.shared.media.storyboard.StoryboardSource
@@ -1241,11 +1242,15 @@ class PlayerScreenState(
         abrController.noteManualSwitch(abrNowMillis())
         pendingStartMillis = currentPosition()
         requestedQuality = quality
-        // 之后几集按这一档的画面高度挑，不照名字找：别的集未必有同名的一档，照名字找不到会退回原画
+        // 之后几集按这一档的有效画面高度（短边）挑，不照名字找：别的集未必有同名的一档，照名字找不到会退回原画
         sessionMaxHeight = if (quality == ORIGINAL_QUALITY) {
             0
         } else {
-            mediaInfo?.availableVariants?.firstOrNull { it.mediaName == quality || it.resolutionName == quality }?.video?.height
+            mediaInfo?.availableVariants
+                ?.filter { it.mediaName == quality || it.resolutionName == quality }
+                ?.map { it.effectiveResolutionHeight() }
+                ?.filter { it > 0 }
+                ?.minOrNull()
         }
         // 切清晰度是用户动作，不是故障：退避次数与换源进度都给新流重新算
         resetRecovery()
@@ -2183,7 +2188,10 @@ class PlayerScreenState(
             out += AbrRendition(
                 name = ORIGINAL_QUALITY,
                 bytesPerSec = origBps,
-                height = origVariant?.video?.height?.takeIf { it > 0 } ?: info.height.takeIf { it > 0 } ?: 1080,
+                height = origVariant?.effectiveResolutionHeight()?.takeIf { it > 0 }
+                    ?: minOf(info.width, info.height).takeIf { it > 0 }
+                    ?: info.height.takeIf { it > 0 }
+                    ?: 1080,
                 mediaId = null,
             )
         }
@@ -2192,7 +2200,7 @@ class PlayerScreenState(
             if (variant.isOrigin || variant.video == null || variant.link.url.isBlank()) continue
             val name = variant.mediaName.ifBlank { variant.resolutionName }.takeIf { it.isNotBlank() } ?: continue
             if (name in failedAutoQualities || !seen.add(name)) continue
-            val h = variant.video?.height ?: 0
+            val h = variant.effectiveResolutionHeight()
             val bps = ((variant.video?.bitRate ?: 0L) / 8L).takeIf { it > 0L }
                 ?: when {
                     h >= 1000 -> 140L * 1024L

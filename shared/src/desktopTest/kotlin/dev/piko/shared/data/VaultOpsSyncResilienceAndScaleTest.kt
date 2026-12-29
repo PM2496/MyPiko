@@ -2487,4 +2487,150 @@ class VaultOpsSyncResilienceAndScaleTest {
             workB.deleteRecursively()
         }
     }
+
+    @Test
+    fun healsCoveredUnmaterializedRowsAndIdempotentlyPrunesRedundantRemoteSnapshotsAndOps() = smoke { scope ->
+        // Verify adaptive large-vault compaction threshold
+        assertEquals(64, VaultOpsSync.effectiveCompactionThreshold(64, 10_000))
+        assertEquals(128, VaultOpsSync.effectiveCompactionThreshold(64, 60_000))
+        assertEquals(256, VaultOpsSync.effectiveCompactionThreshold(64, 300_000))
+        assertEquals(512, VaultOpsSync.effectiveCompactionThreshold(64, 1_500_000))
+        assertEquals(8, VaultOpsSync.effectiveCompactionThreshold(8, 1_500_000))
+
+        val server = FakePikPakServer()
+        val acct = "sync-heal@example.com"
+        val anchor = server.addFolder("PackRoot")
+        val workA = Files.createTempDirectory("piko-heal-a").toFile()
+        val workB = Files.createTempDirectory("piko-heal-b").toFile()
+        try {
+            val http = server.httpClient()
+            val providerA = server.provider(makeClient(http, acct))
+            val providerB = server.provider(makeClient(http, acct))
+            val repoA = object : PikoDriveRepository(providerA, MemoryPreferences(), durableDatabaseFactory = DesktopPikoTreeDatabaseFactory(workA)) {
+                override suspend fun uploadBytes(parentId: String, name: String, bytes: ByteArray): Result<String> = runCatching {
+                    server.addFile(name, parentId, content = bytes).id
+                }
+
+                override suspend fun uploadFile(parentId: String, name: String, sourcePath: kotlinx.io.files.Path, size: Long): Result<String> = runCatching {
+                    val bytes = SystemFileSystem.source(sourcePath).buffered().use { it.readByteArray() }
+                    server.addFile(name, parentId, content = bytes).id
+                }
+            }
+            val snapDownloadsB = AtomicInteger(0)
+            val repoB = object : PikoDriveRepository(providerB, MemoryPreferences(), durableDatabaseFactory = DesktopPikoTreeDatabaseFactory(workB)) {
+                override suspend fun downloadToFile(fileId: String, destPath: kotlinx.io.files.Path): Result<Long> {
+                    snapDownloadsB.incrementAndGet()
+                    return super.downloadToFile(fileId, destPath)
+                }
+            }
+            val ledgerA = repoA.vaultLedger!!
+            val ledgerB = repoB.vaultLedger!!
+            try {
+                val syncA = VaultOpsSync(providerA, repoA, scope, MutableStateFlow(true), pushDelayMs = 50_000L, compactionThreshold = 2)
+                val syncB = VaultOpsSync(providerB, repoB, scope, MutableStateFlow(true), pushDelayMs = 50_000L, compactionThreshold = 100)
+
+                // Device A creates 2 batches -> triggers compaction -> uploads snapshot S1
+                ledgerA.applyLocalOps(
+                    acct,
+                    listOf(VaultOp.UpsertFolder("f1", anchor.id, "Dir1", 1_000L)),
+                    nowMs = 1_000L,
+                ).getOrThrow()
+                ledgerA.applyLocalOps(
+                    acct,
+                    listOf(VaultOp.UpsertFile("e1", "vdir:f1", "a.mp4", 100L, "GCID_A", source = "https://mypikpak.com/s/HEAL1", createdAt = 1_100L)),
+                    nowMs = 1_100L,
+                ).getOrThrow()
+                assertTrue(syncA.syncNow())
+                // Device B syncs S1 (download count = 1)
+                assertTrue(syncB.syncNow())
+                assertEquals(1, snapDownloadsB.get())
+
+                val pikoDir = server.children("").first { it.name == ".piko" }
+                val opsDir = server.children(pikoDir.id).first { it.name == VaultOpsSync.SUBFOLDER_NAME }
+                val snapS1 = server.children(opsDir.id).single { it.name.startsWith(VaultOpsSync.SNAPSHOT_PREFIX) }
+                val snapS1Bytes = repoA.readBytes(snapS1.id).getOrThrow()
+
+                // Device A creates 2 more batches -> uploads superseding snapshot S2
+                ledgerA.applyLocalOps(
+                    acct,
+                    listOf(VaultOp.UpsertFile("e2", "vdir:f1", "b.mp4", 200L, "GCID_B", source = "https://mypikpak.com/s/HEAL1", createdAt = 1_200L)),
+                    nowMs = 1_200L,
+                ).getOrThrow()
+                ledgerA.applyLocalOps(
+                    acct,
+                    listOf(VaultOp.UpsertFile("e3", "vdir:f1", "c.mp4", 300L, "GCID_C", source = "https://mypikpak.com/s/HEAL1", createdAt = 1_300L)),
+                    nowMs = 1_300L,
+                ).getOrThrow()
+                assertTrue(syncA.syncNow())
+
+                val snapS2 = server.children(opsDir.id).single { it.name.startsWith(VaultOpsSync.SNAPSHOT_PREFIX) }
+                assertTrue(snapS2.name != snapS1.name)
+
+                // Simulate interrupted cleanup: re-add older snapshot S1 AND a covered non-leaf batch + its "(1)" duplicate!
+                server.addFile(snapS1.name, opsDir.id, content = snapS1Bytes)
+                val metaA = ledgerA.checkpointMeta(acct)!!
+                val leafSetA = metaA.leafBatchIds.toHashSet()
+                val coveredNonLeafId = metaA.coveredBatchIds.first { it !in leafSetA }
+                val fakeBatch = VaultOpBatch(
+                    schema = 1,
+                    batchId = coveredNonLeafId,
+                    actorId = coveredNonLeafId.substringBefore('-'),
+                    actorSeq = 1L,
+                    logicalClock = 1L,
+                    createdAt = 1L,
+                    parents = listOf("missing-parent-already-covered"),
+                    ops = emptyList(),
+                    digest = AccountVaultLedger.computeBatchDigest(
+                        coveredNonLeafId.substringBefore('-'),
+                        1L,
+                        1L,
+                        listOf("missing-parent-already-covered"),
+                        emptyList(),
+                    ),
+                )
+                val fakeBatchBytes = AccountVaultLedger.encodeBatch(fakeBatch).encodeToByteArray()
+                server.addFile("${VaultOpsSync.FILE_PREFIX}$coveredNonLeafId${VaultOpsSync.FILE_SUFFIX}", opsDir.id, content = fakeBatchBytes)
+                server.addFile("${VaultOpsSync.FILE_PREFIX}$coveredNonLeafId(1)${VaultOpsSync.FILE_SUFFIX}", opsDir.id, content = fakeBatchBytes)
+
+                // Inject a pre-existing zombie materialized=0 row for coveredNonLeafId directly into Device B's SQLite!
+                val dbB = repoB.durableStore!!.databaseFor(acct)!!
+                dbB.execute(
+                    """
+                    INSERT OR REPLACE INTO vault_batches
+                        (batch_id, actor_id, actor_seq, logical_clock, parents_json, ops_json, digest, synced, remote_file_id, sync_state, created_at, materialized)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, 'SYNCED', 1, 0)
+                    """.trimIndent(),
+                    listOf(
+                        coveredNonLeafId,
+                        fakeBatch.actorId,
+                        1L,
+                        1L,
+                        """["missing-parent-already-covered"]""",
+                        "[]",
+                        fakeBatch.digest,
+                        "zombie-remote-id",
+                    ),
+                )
+                assertTrue(ledgerB.hasUnmaterializedBatches(acct), "Precondition: zombie row stuck at materialized=0")
+
+                // Sync Device B: must apply S2 (ONLY 1 new snapshot download, ZERO re-download of S1!),
+                // self-heal the zombie row (unmaterialized=0), AND prune S1 + covered ops + (1) duplicate!
+                assertTrue(syncB.syncNow(), "syncNow must succeed after self-healing covered unmaterialized row")
+                assertFalse(ledgerB.hasUnmaterializedBatches(acct), "Zombie covered row must be healed")
+                assertEquals(2, snapDownloadsB.get(), "Must download S2 once and NEVER re-download already-applied S1")
+
+                val remainingNames = server.children(opsDir.id).map { it.name }
+                assertTrue(snapS2.name in remainingNames, "Canonical snapshot S2 must remain")
+                assertFalse(snapS1.name in remainingNames, "Superseded applied snapshot S1 must be pruned without re-download")
+                assertFalse("${VaultOpsSync.FILE_PREFIX}$coveredNonLeafId${VaultOpsSync.FILE_SUFFIX}" in remainingNames, "Covered non-leaf op must be pruned")
+                assertFalse("${VaultOpsSync.FILE_PREFIX}$coveredNonLeafId(1)${VaultOpsSync.FILE_SUFFIX}" in remainingNames, "Duplicate (1) covered op must be pruned")
+            } finally {
+                repoA.durableStore?.close()
+                repoB.durableStore?.close()
+            }
+        } finally {
+            workA.deleteRecursively()
+            workB.deleteRecursively()
+        }
+    }
 }

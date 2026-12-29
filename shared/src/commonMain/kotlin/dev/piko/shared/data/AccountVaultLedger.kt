@@ -2161,7 +2161,9 @@ class AccountVaultLedger(
             val db = store.databaseFor(account)
                 ?: return@withPikoLock Result.failure(IllegalStateException("Durable database unavailable for active account"))
             runCatching {
-                val existingIds = loadKnownBatchIds(db)
+                val existingIds = HashSet<String>(loadKnownBatchIds(db)).apply {
+                    loadCheckpointMetaInDb(db)?.coveredBatchIds?.let(::addAll)
+                }
                 val unseen = remoteBatches.filterNot { (_, batch) -> batch.batchId in existingIds }
                 if (unseen.isEmpty() && countUnmaterializedBatches(db) == 0) {
                     val proj = _projection.value
@@ -2393,6 +2395,20 @@ class AccountVaultLedger(
         meta.logicalClock == logicalClock &&
             meta.actorId == actorId &&
             meta.digest.startsWith(digestPrefix, ignoreCase = true)
+    }
+
+    /**
+     * Returns true when [remoteFileName] was previously verified & applied (or proven strictly
+     * covered) into the monotonically growing local checkpoint, so its covered batch set is
+     * guaranteed to be a subset of the current checkpoint without re-downloading the file.
+     */
+    fun isSnapshotProvenCoveredByCurrentCheckpoint(
+        account: String,
+        remoteFileName: String,
+    ): Boolean = withPikoLock(lock) {
+        val db = store.databaseFor(account) ?: return@withPikoLock false
+        loadCheckpointMetaInDb(db) ?: return@withPikoLock false
+        remoteFileName in loadAppliedSnapshotFilesInDb(db)
     }
 
     fun diagnosticsSnapshot(account: String): VaultLedgerDiagnostics? = withPikoLock(lock) {
@@ -3345,7 +3361,20 @@ class AccountVaultLedger(
     ): PromoteReport {
         val checkpointMeta = loadCheckpointMetaInDb(db)
         val coveredByCheckpoint = checkpointMeta?.coveredBatchIds?.toHashSet().orEmpty()
+        val checkpointLeaves = checkpointMeta?.leafBatchIds?.toHashSet().orEmpty()
         val allMeta = readBatchMetaWhere(db, "", emptyList())
+
+        // Self-heal pre-existing unmaterialized rows that are already covered by the checkpoint
+        // (e.g. duplicate `(1)` batches inserted by older builds); otherwise `coveredByCheckpoint`
+        // in `materializedIds` skips them forever and permanently deadlocks compaction.
+        val healedCoveredRows = allMeta.filter { !it.materialized && it.batchId in coveredByCheckpoint }
+        for (meta in healedCoveredRows) {
+            if (meta.batchId !in checkpointLeaves) {
+                db.execute("DELETE FROM vault_batches WHERE batch_id = ? AND synced = 1", listOf(meta.batchId))
+            }
+            db.execute("UPDATE vault_batches SET materialized = 1 WHERE batch_id = ?", listOf(meta.batchId))
+        }
+
         val materializedIds = HashSet<String>(coveredByCheckpoint.size + allMeta.size).apply {
             addAll(coveredByCheckpoint)
             allMeta.forEach { if (it.materialized) add(it.batchId) }
@@ -3365,7 +3394,12 @@ class AccountVaultLedger(
             }
         }
         if (newlyPromoted.isEmpty() && !forceRematerialize) {
-            return PromoteReport(promotedAny = false, promotedCount = 0, usedFullReplay = false, touchedFolders = emptySet())
+            return PromoteReport(
+                promotedAny = healedCoveredRows.isNotEmpty(),
+                promotedCount = healedCoveredRows.size,
+                usedFullReplay = false,
+                touchedFolders = emptySet(),
+            )
         }
         for (meta in newlyPromoted) {
             db.execute("UPDATE vault_batches SET materialized = 1 WHERE batch_id = ?", listOf(meta.batchId))

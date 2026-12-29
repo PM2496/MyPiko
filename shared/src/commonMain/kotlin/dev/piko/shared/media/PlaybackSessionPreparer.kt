@@ -43,6 +43,7 @@ import io.github.nihildigit.pikpak.getFile
 import io.github.nihildigit.pikpak.leaseDetail
 import io.github.nihildigit.pikpak.resolveVariant
 import io.github.nihildigit.pikpak.streamRangeFromUrl
+import io.github.nihildigit.pikpak.variant
 import io.github.nihildigit.pikpak.withApiPriority
 import io.ktor.utils.io.readAvailable
 import kotlin.concurrent.Volatile
@@ -107,13 +108,34 @@ val PlayableMediaInfo.transcodeName: String?
     get() = if (isOrigin) null else availableVariants.firstOrNull { it.mediaId == mediaId }?.qualityName
 
 /**
- * 画面高度不超过 [maxHeight] 的可读转码里最大的一档。没有返回 null，调用方退回原画：
+ * 用于画质档位比较的有效分辨率高度：同时具备宽高时取短边 `min(width, height)`，
+ * 使竖屏视频（如 480×852、404×720）与横屏视频（852×480）按同一标准（480P）匹配上限；
+ * 仅有一维或尺寸未知时退回可用维度或 0。
+ */
+internal fun MediaVariant.effectiveResolutionHeight(): Int {
+    val w = video?.width?.takeIf { it > 0 } ?: 0
+    val h = video?.height?.takeIf { it > 0 } ?: 0
+    return when {
+        w > 0 && h > 0 -> minOf(w, h)
+        h > 0 -> h
+        w > 0 -> w
+        else -> 0
+    }
+}
+
+/**
+ * 画面有效高度（短边）不超过 [maxHeight] 的可读转码里最大的一档。没有返回 null，调用方退回原画：
  * 上限是为了省流量，挑一档更高的转码违背本意，原画至少是用户本来就会看到的。
  */
-fun List<MediaVariant>.transcodeNameAtMost(maxHeight: Int): String? = this
-    .filter { !it.isOrigin && it.video != null && it.link.url.isNotBlank() && (it.video?.height ?: 0) <= maxHeight }
-    .maxByOrNull { it.video?.height ?: 0 }
-    ?.qualityName
+fun List<MediaVariant>.transcodeAtMost(maxHeight: Int): MediaVariant? = this
+    .filter { !it.isOrigin && it.video != null && it.link.url.isNotBlank() && it.effectiveResolutionHeight() <= maxHeight }
+    .maxWithOrNull(compareBy<MediaVariant> { it.effectiveResolutionHeight() }.thenBy { it.video?.height ?: 0 })
+
+/**
+ * 画面有效高度（短边）不超过 [maxHeight] 的可读转码里最大一档的名称，见 [transcodeAtMost]。
+ */
+fun List<MediaVariant>.transcodeNameAtMost(maxHeight: Int): String? =
+    transcodeAtMost(maxHeight)?.qualityName
 
 private val InactivePlaybackReactivation: StateFlow<Boolean> = MutableStateFlow(false).asStateFlow()
 
@@ -639,9 +661,13 @@ internal class PlaybackSessionPreparer(
                     }
                 }
                 val detail = detailResolver.fetchOrReuseInteractiveDetail(client, fileId)
-                val resolution = preferredResolution
-                    ?: defaultMaxHeight.takeIf { it > 0 }?.let { detail.medias.transcodeNameAtMost(it) }
-                val resolved = detail.resolveVariant(preferenceFor(resolution))
+                val resolved = if (preferredResolution != null) {
+                    detail.resolveVariant(preferenceFor(preferredResolution))
+                } else {
+                    val capped = defaultMaxHeight.takeIf { it > 0 }?.let { detail.medias.transcodeAtMost(it) }
+                    capped?.mediaId?.takeIf { it.isNotBlank() }?.let { detail.variant(it) }
+                        ?: detail.resolveVariant(preferenceFor(capped?.qualityName))
+                }
                 val info = playableMediaInfo(detail, resolved, fileId)
                 val leased = LeasedFile.isLeased(fileId)
                 val stream = if (info.kind == PlayableMediaKind.Video || info.kind == PlayableMediaKind.Audio) {

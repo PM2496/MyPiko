@@ -234,7 +234,7 @@ internal class TranscodeQualityProber(
         val transcodes = if (LeasedFile.isLeased(fileId)) {
             emptyList()
         } else {
-            detail.downloadableTranscodes().sortedByDescending { it.video?.height ?: 0 }
+            detail.downloadableTranscodes().sortedByDescending { it.effectiveResolutionHeight() }
         }
         val latestSink = metadataSinkProvider()
         val content = latestSink?.lookupContent(client, detail.hash, detail.sizeBytes)
@@ -364,13 +364,13 @@ internal class TranscodeQualityProber(
     }
 
     private fun originalQuality(detail: FileDetail, durationMs: Long) =
-        DownloadQuality(null, null, detail.medias.firstOrNull { it.isOrigin }?.video?.height ?: 0, detail.sizeBytes, durationMs)
+        DownloadQuality(null, null, detail.medias.firstOrNull { it.isOrigin }?.effectiveResolutionHeight() ?: 0, detail.sizeBytes, durationMs)
 
     private fun FileDetail.downloadableTranscodes(): List<MediaVariant> =
         medias.filter { !it.isOrigin && it.video != null && it.link.url.isNotBlank() && it.qualityName != null }
 
     private fun MediaVariant.toDownloadQuality(fallbackDurationMs: Long, sizeBytes: Long? = null, unreadable: Boolean = false) =
-        DownloadQuality(qualityName, mediaId, video?.height ?: 0, sizeBytes, video?.duration?.times(1000) ?: fallbackDurationMs, unreadable = unreadable)
+        DownloadQuality(qualityName, mediaId, effectiveResolutionHeight(), sizeBytes, video?.duration?.times(1000) ?: fallbackDurationMs, unreadable = unreadable)
 
     suspend fun probeTranscode(client: PikPakClient, media: MediaVariant): Long =
         client.streamRangeFromUrl(media.link.url, start = 0L, length = 1L) { stream ->
