@@ -2961,24 +2961,84 @@ class VaultOpsSyncResilienceAndScaleTest {
                 // Replace validPlainNode (old fileId) with a brand-new fileId keeping the SAME filename `plainName`!
                 providerA.currentClient.value!!.batchDelete(listOf(validPlainNode.id))
                 server.addFile(plainName, opsDir.id, content = AccountVaultLedger.encodeSnapshot(divSnap).encodeToByteArray())
-                // Other peer (which already has verified_remote_snapshots_v1 entries) must detect changed fileId & merge divSnap!
-                val otherLedger = if (winnerName == nameA) ledgerB else ledgerA
-                val otherSync = if (winnerName == nameA) syncNoCompactB else syncNoCompactA
-                assertTrue(otherSync.syncNow())
+                // SAME device (`winnerLedger`, which holds BOTH `checkpointMeta` matching `plainName`'s clock/actor/digest
+                // AND `verified_remote_snapshots_v1` for `validPlainNode.id`) MUST detect changed fileId, refuse logical
+                // skip, re-download `plainName`, and merge `extra_divergent_node`!
+                assertTrue(winnerNoCompact.syncNow())
                 assertTrue(
-                    otherLedger.activeNodesSnapshot().containsKey("extra_divergent_node"),
-                    "Replaced remote snapshot with new fileId under same filename MUST be re-verified and merged",
+                    winnerLedger.activeNodesSnapshot().containsKey("extra_divergent_node"),
+                    "Same device with verified old fileId MUST re-verify and merge replaced remote snapshot under same filename",
                 )
 
+                // --- P1-NEW-01: Interrupted .json -> .json.gz migration recovery ---
+                // Simulate crash right after uploading valid .json.gz before recording physical verification:
+                // BOTH valid plain.json (verified locally) and unverified valid .json.gz coexist on remote!
+                val otherLedger = if (winnerName == nameA) ledgerB else ledgerA
+                val otherRepo = if (winnerName == nameA) repoB else repoA
+                val otherProvider = if (winnerName == nameA) providerB else providerA
+                val recoveryPlainPath = kotlinx.io.files.Path(tmpDir.resolve("rec.json").absolutePath)
+                val recoveryGzPath = kotlinx.io.files.Path(tmpDir.resolve("rec.json.gz").absolutePath)
+                // Ensure otherLedger has a clean checkpoint with 0 uncovered batches
+                otherLedger.applyLocalOps(acct, listOf(VaultOp.UpsertFile("eRec", "vdir:fR3", "rec.mp4", 55L, "GCIDREC", source = "https://mypikpak.com/s/VOR3", createdAt = 2_000L)), nowMs = 2_000L).getOrThrow()
+                val recSyncBase = VaultOpsSync(otherProvider, otherRepo, scope, MutableStateFlow(true), pushDelayMs = 50_000L, compactionThreshold = 100, autoMigrateUncompressedSnapshot = false)
+                assertTrue(recSyncBase.syncNow())
+                val (recMeta, recPlainSize) = otherLedger.exportCheckpointSnapshotToFile(acct, recoveryPlainPath, minSyncedBatches = 0, compressGzip = false)!!
+                val recPlainName = "${VaultOpsSync.SNAPSHOT_PREFIX}${recMeta.logicalClock.toString().padStart(16, '0')}-${recMeta.actorId}-${recMeta.digest.take(12)}${VaultOpsSync.FILE_SUFFIX}"
+                val recGzName = "${VaultOpsSync.SNAPSHOT_PREFIX}${recMeta.logicalClock.toString().padStart(16, '0')}-${recMeta.actorId}-${recMeta.digest.take(12)}${VaultOpsSync.GZIP_SNAPSHOT_SUFFIX}"
+                // Clear remote snapshots and upload BOTH recPlainName and valid unverified recGzName
+                val allSnapIds = server.children(opsDir.id).filter { it.name.startsWith(VaultOpsSync.SNAPSHOT_PREFIX) }.map { it.id }
+                if (allSnapIds.isNotEmpty()) providerA.currentClient.value!!.batchDelete(allSnapIds)
+                val recPlainNode = server.addFile(recPlainName, opsDir.id, content = SystemFileSystem.source(recoveryPlainPath).buffered().use { it.readByteArray() })
+                assertTrue(otherLedger.retireCoveredSyncedBatchesFromCurrentNodes(acct, recMeta, remoteFileName = recPlainName, remoteFileId = recPlainNode.id, remoteSizeBytes = recPlainSize))
+                // Export valid .json.gz from clean checkpoint, upload to remote, WITHOUT recording it in otherLedger's verified_remote_snapshots_v1!
+                otherLedger.exportCheckpointSnapshotToFile(acct, recoveryGzPath, minSyncedBatches = 0, compressGzip = true)!!
+                server.addFile(recGzName, opsDir.id, content = SystemFileSystem.source(recoveryGzPath).buffered().use { it.readByteArray() })
+                // Run upgraded sync with autoMigrateUncompressedSnapshot = true: must recover by verifying recGzName and pruning recPlainName!
+                val recSyncUpgraded = VaultOpsSync(otherProvider, otherRepo, scope, MutableStateFlow(true), pushDelayMs = 50_000L, compactionThreshold = 512, useGzipSnapshots = true, autoMigrateUncompressedSnapshot = true)
+                assertTrue(recSyncUpgraded.syncNow())
+                val snapsAfterRecovery = server.children(opsDir.id).filter { it.name.startsWith(VaultOpsSync.SNAPSHOT_PREFIX) }.map { it.name }
+                assertEquals(listOf(recGzName), snapsAfterRecovery, "Interrupted migration recovery must verify .json.gz and prune legacy .json!")
+
+                // --- P1-NEW-02: Equal coveredBatchIds with divergent node states MUST merge instead of skipping/pruning ---
+                val workDiv = Files.createTempDirectory("piko-r3-div").toFile()
+                try {
+                    val repoDiv = PikoDriveRepository(providerA, MemoryPreferences(), durableDatabaseFactory = DesktopPikoTreeDatabaseFactory(workDiv))
+                    val ledgerDiv = repoDiv.vaultLedger!!
+                    try {
+                        val sharedCovered = listOf("actX-1-111111111111", "actX-2-222222222222")
+                        val sharedLeaves = listOf("actX-2-222222222222")
+                        val nodeV1 = VaultCheckpointNode("nDiv", false, anchor.id, "orig_by_A.mp4", 10L, "G1", createdAt = 100L, updatedAt = 100L, updatedClock = 100L, updatedActor = "actA")
+                        val nodeV2 = VaultCheckpointNode("nDiv", false, anchor.id, "renamed_by_B.mp4", 10L, "G1", createdAt = 100L, updatedAt = 200L, updatedClock = 200L, updatedActor = "actB")
+                        val snapA = VaultCheckpointSnapshot(1, 300L, "actA", 300L, sharedCovered, sharedLeaves, listOf(nodeV1), AccountVaultLedger.computeSnapshotDigest(300L, "actA", sharedCovered, sharedLeaves, listOf(nodeV1)))
+                        val snapB = VaultCheckpointSnapshot(1, 300L, "actB", 300L, sharedCovered, sharedLeaves, listOf(nodeV2), AccountVaultLedger.computeSnapshotDigest(300L, "actB", sharedCovered, sharedLeaves, listOf(nodeV2)))
+                        val pA = kotlinx.io.files.Path(tmpDir.resolve("divA.json").absolutePath)
+                        val pB = kotlinx.io.files.Path(tmpDir.resolve("divB.json").absolutePath)
+                        val bA = AccountVaultLedger.encodeSnapshot(snapA).encodeToByteArray()
+                        val bB = AccountVaultLedger.encodeSnapshot(snapB).encodeToByteArray()
+                        SystemFileSystem.sink(pA).buffered().use { it.write(bA) }
+                        SystemFileSystem.sink(pB).buffered().use { it.write(bB) }
+                        ledgerDiv.applyCheckpointSnapshotFile(acct, pA, remoteFileName = "vault-snapshot-0000000000000300-actA-${snapA.digest.take(12)}.json", remoteFileId = "idA", remoteSizeBytes = bA.size.toLong()).getOrThrow()
+                        val statsB = ledgerDiv.applyCheckpointSnapshotFile(acct, pB, remoteFileName = "vault-snapshot-0000000000000300-actB-${snapB.digest.take(12)}.json", remoteFileId = "idB", remoteSizeBytes = bB.size.toLong()).getOrThrow()
+                        assertFalse(statsB.skippedAsCovered, "Divergent node state with equal coveredBatchIds MUST NOT skipAsCovered!")
+                        assertEquals("renamed_by_B.mp4", ledgerDiv.activeNodesSnapshot()["nDiv"]?.name, "Divergent equal-covered snapshot must merge conflict-free")
+                        assertFalse(
+                            ledgerDiv.isSnapshotProvenCoveredByCurrentCheckpoint(acct, "idB", "vault-snapshot-0000000000000300-actB-${snapB.digest.take(12)}.json", bB.size.toLong()),
+                            "Divergent equal-covered snapshot must NOT be authorized for pruning",
+                        )
+                    } finally {
+                        repoDiv.durableStore?.close()
+                    }
+                } finally {
+                    workDiv.deleteRecursively()
+                }
+
                 // --- P1-03: Pure format migration MUST abort if vault_nodes diverges from stored checkpoint digest ---
-                val winnerDb = (if (winnerName == nameA) repoA else repoB).durableStore!!.databaseFor(acct)!!
-                // Ensure zero uncovered batches first
-                assertTrue(winnerLedger.retireCoveredSyncedBatchesFromCurrentNodes(acct, plainMeta, remoteFileName = plainName, remoteFileId = "tmp-id", remoteSizeBytes = plainSize))
-                // Tamper with vault_nodes directly to simulate historical projection drift
-                winnerDb.execute("UPDATE vault_nodes SET name = 'TAMPERED' WHERE node_id = 'eR3'")
+                val otherDb = otherRepo.durableStore!!.databaseFor(acct)!!
+                // otherLedger already has recMeta cleanly retired with 0 uncovered batches; tamper vault_nodes directly!
+                otherDb.execute("UPDATE vault_nodes SET name = 'TAMPERED' WHERE node_id = 'eRec'")
                 val driftPath = kotlinx.io.files.Path(tmpDir.resolve("drift.json.gz").absolutePath)
-                val driftExport = winnerLedger.exportCheckpointSnapshotToFile(acct, driftPath, minSyncedBatches = 0, compressGzip = true)
-                assertEquals(null, driftExport, "Pure format migration MUST abort when vault_nodes diverges from checkpoint digest")
+                val driftExport = otherLedger.exportCheckpointSnapshotToFileDetailed(acct, driftPath, minSyncedBatches = 0, compressGzip = true)
+                assertTrue(driftExport is CheckpointExportResult.IntegrityDrift, "Pure format migration MUST return IntegrityDrift when vault_nodes diverges from checkpoint digest")
             } finally {
                 repoA.durableStore?.close()
                 repoB.durableStore?.close()

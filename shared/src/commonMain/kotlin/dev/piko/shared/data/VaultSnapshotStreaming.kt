@@ -345,6 +345,35 @@ internal object VaultSnapshotStreaming {
         return digest
     }
 
+    /**
+     * Computes a streaming [PikPakHash] over ONLY the canonical sorted nodes array (excluding
+     * actorId, logicalClock, createdAt, and batch lists). Used to verify whether two snapshots
+     * with identical `coveredBatchIds` actually represent identical node states before allowing
+     * one to supersede/prune the other.
+     */
+    fun computeNodesOnlyDigestStreaming(
+        withSortedNodes: ((Iterator<VaultCheckpointNode>) -> Unit) -> Unit,
+    ): String {
+        val headerBytes = OPEN_BRACKET_BYTES
+        var totalBytes = headerBytes.size.toLong() + 1L // +1 for closing ']'
+        withSortedNodes { iter ->
+            var first = true
+            while (iter.hasNext()) {
+                val node = iter.next()
+                if (!first) totalBytes += 1L else first = false
+                totalBytes += encodeNodeUtf8(node).size.toLong()
+            }
+        }
+        var digest = ""
+        withSortedNodes { iter ->
+            val rawSource = SnapshotCanonicalRawSource(headerBytes, iter)
+            digest = PikPakHash.fromSource(rawSource.buffered(), totalBytes).lowercase()
+        }
+        return digest
+    }
+
+    private val OPEN_BRACKET_BYTES = byteArrayOf('['.code.toByte())
+
     internal fun encodeNodeUtf8(node: VaultCheckpointNode): ByteArray =
         AccountVaultLedger.json.encodeToString(nodeSerializer, node).encodeToByteArray()
 

@@ -1,6 +1,7 @@
 package dev.piko.shared.sync
 
 import dev.piko.shared.data.AccountVaultLedger
+import dev.piko.shared.data.CheckpointExportResult
 import dev.piko.shared.data.DriveChange
 import dev.piko.shared.data.PikoClientProvider
 import dev.piko.shared.data.PikoDriveRepository
@@ -86,7 +87,7 @@ class VaultOpsSync(
     private val folderMapLock = dev.piko.shared.util.PikoLock()
     private val sessionTempTag = Random.nextLong().toULong().toString(16).take(8)
     private var syncRoundCounter: Long = 0L
-    private var lastCompactionFailedMark: TimeMark? = null
+    private val compactionFailedByAccount = HashMap<String, TimeMark>()
 
     private data class SnapshotFileKey(
         val logicalClock: Long,
@@ -558,12 +559,13 @@ class VaultOpsSync(
             ledger.notifyCursorsReadyForSync(account)
         }
 
-        // 3. Idempotently prune obsolete remote op-batches and verified-covered peer snapshots
-        //    already superseded by a confirmed COMPLETE canonical snapshot on remote, then run
-        //    streaming history compaction (or one-time legacy .json -> .json.gz migration) if due.
+        // 3. Recover any interrupted .json -> .json.gz migration (stream-verifying an unverified
+        //    canonical .json.gz so legacy .json can be safely pruned), idempotently prune obsolete
+        //    remote op-batches and verified-covered peer snapshots, then run streaming compaction.
         val activeFolderId = folderId ?: dev.piko.shared.util.withPikoLock(folderMapLock) { vaultOpsFolderByAccount[account] }
         if (!hadPullGap && activeFolderId != null) {
             if (remoteListing.isNotEmpty()) {
+                recoverUnverifiedMigratedGzipSnapshot(boundClient, remoteListing, ledger, round)
                 pruneRedundantRemoteHistory(boundClient, activeFolderId, remoteListing, ledger, duplicateCoveredOps, round)
             }
             maybeCompactHistory(boundClient, activeFolderId, remoteListing, ledger, round)
@@ -600,6 +602,124 @@ class VaultOpsSync(
         return decoded.batchId == expected.batchId &&
             decoded.digest.equals(expected.digest, ignoreCase = true) &&
             recomputed.equals(expected.digest, ignoreCase = true)
+    }
+
+    /**
+     * P1-NEW-01 recovery: if a previous `.json -> .json.gz` migration uploaded a canonical
+     * `.json.gz` and exited before recording physical verification (so both `.json` and `.json.gz`
+     * coexist on remote), stream-download & physically verify the `.json.gz` once so
+     * [pruneRedundantRemoteHistory] can safely remove the superseded legacy `.json`.
+     * If `.json.gz` is corrupted, verification fails cleanly, records per-account backoff, and
+     * leaves the valid legacy `.json` untouched.
+     */
+    private suspend fun recoverUnverifiedMigratedGzipSnapshot(
+        boundClient: PikPakClient,
+        remoteListing: List<FileStat>,
+        ledger: AccountVaultLedger,
+        round: Long,
+    ) {
+        if (!useGzipSnapshots || !autoMigrateUncompressedSnapshot) return
+        val account = boundClient.account
+        if (isCompactionInBackoff(account)) return
+        val meta = ledger.checkpointMeta(account) ?: return
+        val completeSnapshots = remoteListing.filter(::isCompleteSnapshotFile)
+        val hasPlainSnapshot = completeSnapshots.any { !it.name.endsWith(GZIP_SNAPSHOT_SUFFIX) }
+        if (!hasPlainSnapshot) return
+        val globalCanonical = completeSnapshots.maxWithOrNull(CANONICAL_SNAPSHOT_ORDER) ?: return
+        val canonicalGzName = snapshotFileName(meta.logicalClock, meta.actorId, meta.digest, gzip = true)
+        if (globalCanonical.name != canonicalGzName || globalCanonical.sizeBytes <= 0L) return
+        if (ledger.isRemoteSnapshotPhysicallyVerified(
+                account = account,
+                fileId = globalCanonical.id,
+                fileName = globalCanonical.name,
+                sizeBytes = globalCanonical.sizeBytes,
+                contentHash = globalCanonical.hash,
+                expectedLogicalDigest = meta.digest,
+            )
+        ) {
+            return
+        }
+
+        val tmpSnap = newTempSnapshotPath("recover-gz", gzip = true)
+        try {
+            val downloadedBytes = downloadRemoteToFile(boundClient, globalCanonical.id, tmpSnap)
+                .logFailure(TAG, "VaultOpsSync[#$round] migration recovery download failed")
+                .getOrNull()
+            if (downloadedBytes == null || downloadedBytes <= 0L || downloadedBytes != globalCanonical.sizeBytes) {
+                recordCompactionFailure(account)
+                PikoLog.w(
+                    TAG,
+                    "VaultOpsSync[#$round] migration recovery aborted: size mismatch (downloaded=$downloadedBytes, remote=${globalCanonical.sizeBytes})",
+                )
+                return
+            }
+            val verified = ledger.applyCheckpointSnapshotFile(
+                account = account,
+                filePath = tmpSnap,
+                remoteFileName = globalCanonical.name,
+                remoteFileId = globalCanonical.id,
+                remoteSizeBytes = downloadedBytes,
+                remoteContentHash = globalCanonical.hash,
+            )
+            if (verified.isFailure) {
+                recordCompactionFailure(account)
+                PikoLog.w(
+                    TAG,
+                    "VaultOpsSync[#$round] migration recovery verification failed for ${globalCanonical.name}; preserving legacy .json",
+                    verified.exceptionOrNull(),
+                )
+            } else {
+                PikoLog.i(
+                    TAG,
+                    "VaultOpsSync[#$round] migration recovery verified ${globalCanonical.name} ($downloadedBytes B); ready to prune legacy .json",
+                )
+            }
+        } finally {
+            deleteQuietly(tmpSnap)
+        }
+    }
+
+    /**
+     * Re-lists [folderId] immediately before calling `batchDelete` and confirms [expectedWinner]
+     * is still present, COMPLETE, has identical physical identity, and remains the unique global
+     * canonical winner under [CANONICAL_SNAPSHOT_ORDER].
+     */
+    private suspend fun confirmCanonicalWinnerBeforeDelete(
+        boundClient: PikPakClient,
+        folderId: String,
+        expectedWinner: FileStat,
+    ): Boolean {
+        requireBoundClient(boundClient)
+        val recheckListing = runSuspendCatching { boundClient.listFiles(folderId) }.getOrNull() ?: return false
+        val recheckWinner = recheckListing.filter(::isCompleteSnapshotFile)
+            .maxWithOrNull(CANONICAL_SNAPSHOT_ORDER) ?: return false
+        if (recheckWinner.id != expectedWinner.id ||
+            recheckWinner.name != expectedWinner.name ||
+            recheckWinner.sizeBytes <= 0L ||
+            recheckWinner.sizeBytes != expectedWinner.sizeBytes
+        ) {
+            return false
+        }
+        if (expectedWinner.hash.isNotBlank() && recheckWinner.hash.isNotBlank() &&
+            !recheckWinner.hash.equals(expectedWinner.hash, ignoreCase = true)
+        ) {
+            return false
+        }
+        return true
+    }
+
+    private fun isCompactionInBackoff(account: String): Boolean {
+        if (compactionThreshold != DEFAULT_COMPACTION_THRESHOLD) return false
+        val failedMark = compactionFailedByAccount[account] ?: return false
+        return failedMark.elapsedNow() < COMPACTION_FAILURE_BACKOFF
+    }
+
+    private fun recordCompactionFailure(account: String) {
+        compactionFailedByAccount[account] = TimeSource.Monotonic.markNow()
+    }
+
+    private fun clearCompactionFailure(account: String) {
+        compactionFailedByAccount.remove(account)
     }
 
     /**
@@ -684,20 +804,7 @@ class VaultOpsSync(
         }
 
         if (obsoleteIds.isEmpty()) return
-        // Re-confirm the winning canonical snapshot is still present, intact, and still the global
-        // winner right before calling batchDelete.
-        requireBoundClient(boundClient)
-        val recheckListing = runSuspendCatching { boundClient.listFiles(folderId) }.getOrNull() ?: return
-        val recheckSnaps = recheckListing.filter(::isCompleteSnapshotFile)
-        val recheckWinner = recheckSnaps.maxWithOrNull(CANONICAL_SNAPSHOT_ORDER) ?: return
-        if (recheckWinner.id != globalCanonical.id ||
-            recheckWinner.name != globalCanonical.name ||
-            recheckWinner.sizeBytes != globalCanonical.sizeBytes ||
-            (globalCanonical.hash.isNotBlank() && recheckWinner.hash.isNotBlank() &&
-                !recheckWinner.hash.equals(globalCanonical.hash, ignoreCase = true))
-        ) {
-            return
-        }
+        if (!confirmCanonicalWinnerBeforeDelete(boundClient, folderId, globalCanonical)) return
 
         val idList = obsoleteIds.toList()
         var deletedCount = 0
@@ -721,13 +828,8 @@ class VaultOpsSync(
         ledger: AccountVaultLedger,
         round: Long,
     ) {
-        if (compactionThreshold == DEFAULT_COMPACTION_THRESHOLD) {
-            val failedMark = lastCompactionFailedMark
-            if (failedMark != null && failedMark.elapsedNow() < COMPACTION_FAILURE_BACKOFF) {
-                return
-            }
-        }
         val account = boundClient.account
+        if (isCompactionInBackoff(account)) return
         val activeNodes = ledger.diagnosticsSnapshot(account)?.activeNodeCount ?: 0
         val completeBefore = remoteListing.filter(::isCompleteSnapshotFile)
         val migratingUncompressed = useGzipSnapshots && autoMigrateUncompressedSnapshot &&
@@ -738,18 +840,29 @@ class VaultOpsSync(
         val compactMark = TimeSource.Monotonic.markNow()
         val tmpOut = newTempSnapshotPath("export", gzip = useGzipSnapshots)
         var succeeded = false
-        var attempted = false
+        var shouldBackoffOnAbort = false
         try {
-            val exported = ledger.exportCheckpointSnapshotToFile(
+            val exportRes = ledger.exportCheckpointSnapshotToFileDetailed(
                 account = account,
                 destPath = tmpOut,
                 minSyncedBatches = effectiveThreshold,
                 maxNodes = maxCompactionNodes ?: Int.MAX_VALUE,
                 compressGzip = useGzipSnapshots,
-            ) ?: return
-            attempted = true
-            val (meta, snapSizeBytes) = exported
+            )
+            val (meta, snapSizeBytes) = when (exportRes) {
+                CheckpointExportResult.NotNeeded -> return
+                is CheckpointExportResult.IntegrityDrift -> {
+                    shouldBackoffOnAbort = true
+                    return
+                }
+                is CheckpointExportResult.Exported -> exportRes.meta to exportRes.sizeBytes
+            }
+            shouldBackoffOnAbort = true
             val localFileHash = computeFilePikPakHash(tmpOut, snapSizeBytes)
+            if (localFileHash.isBlank()) {
+                PikoLog.w(TAG, "VaultOpsSync[#$round] compaction aborted: failed to compute local snapshot PikPakHash")
+                return
+            }
             requireBoundClient(boundClient)
             val snapName = snapshotFileName(meta.logicalClock, meta.actorId, meta.digest, gzip = useGzipSnapshots)
             val uploadedId = uploadRemoteFile(boundClient, folderId, snapName, tmpOut, snapSizeBytes)
@@ -770,7 +883,7 @@ class VaultOpsSync(
                 )
                 return
             }
-            if (confirmedSnap.hash.isNotBlank() && localFileHash.isNotBlank() &&
+            if (confirmedSnap.hash.isNotBlank() &&
                 !confirmedSnap.hash.equals(localFileHash, ignoreCase = true)
             ) {
                 PikoLog.w(
@@ -843,7 +956,12 @@ class VaultOpsSync(
             }
             var deletedCount = 0
             if (obsoleteFileIds.isNotEmpty() && clients.currentClient.value === boundClient) {
-                // Delete obsolete remote batch files in safe chunks so giant compactions don't exceed API batch size limits.
+                // P2-NEW-02: re-confirm the winning snapshot is still intact & canonical on remote
+                // right before calling batchDelete (especially after long verification/retirement).
+                if (!confirmCanonicalWinnerBeforeDelete(boundClient, folderId, confirmedSnap)) {
+                    PikoLog.w(TAG, "VaultOpsSync[#$round] compaction skipped remote delete: canonical snapshot recheck failed")
+                    return
+                }
                 obsoleteFileIds.chunked(REMOTE_DELETE_BATCH_SIZE).forEach { batch ->
                     if (clients.currentClient.value !== boundClient) return@forEach
                     val res = runSuspendCatching { boundClient.batchDelete(batch) }
@@ -852,7 +970,7 @@ class VaultOpsSync(
                 }
             }
             succeeded = true
-            lastCompactionFailedMark = null
+            clearCompactionFailure(account)
             PikoLog.i(
                 TAG,
                 "VaultOpsSync[#$round] streaming compaction done: gzip=$useGzipSnapshots, migratedUncompressed=$migratingUncompressed, " +
@@ -860,9 +978,14 @@ class VaultOpsSync(
                     "deletedRemoteFiles=$deletedCount/${obsoleteFileIds.size}, " +
                     "elapsedMs=${compactMark.elapsedNow().inWholeMilliseconds}, heap=${heapSummary()}",
             )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (err: Throwable) {
+            shouldBackoffOnAbort = true
+            throw err
         } finally {
-            if (attempted && !succeeded) {
-                lastCompactionFailedMark = TimeSource.Monotonic.markNow()
+            if (shouldBackoffOnAbort && !succeeded) {
+                recordCompactionFailure(account)
             }
             deleteQuietly(tmpOut)
         }
