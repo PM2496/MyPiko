@@ -3049,4 +3049,267 @@ class VaultOpsSyncResilienceAndScaleTest {
             tmpDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun round22AuditRegressionFixes_concurrentDivergentPruneGuardCommutativeMergeAndLegacyRecovery() = smoke { scope ->
+        val acct = "r22@example.com"
+
+        // --- 1. P1-02 (algebraic): mergeCheckpointNodes MUST be commutative, associative, and idempotent on identical stamps ---
+        val nA = VaultCheckpointNode("nTie", false, "real:p2", "original_state.mp4", 100L, "GCID1", createdAt = 10L, updatedAt = 200L, updatedClock = 200L, updatedActor = "X")
+        val nB = VaultCheckpointNode("nTie", false, "real:p2", "renamed_state.mp4", 100L, "GCID1", createdAt = 20L, updatedAt = 200L, updatedClock = 200L, updatedActor = "X")
+        val nC = VaultCheckpointNode("nTie", false, "real:p2", "middle_state.mp4", 100L, "GCID1", createdAt = 15L, updatedAt = 200L, updatedClock = 200L, updatedActor = "X", deletedAt = 250L, deletedClock = 250L, deletedActor = "Y")
+        assertEquals(AccountVaultLedger.mergeCheckpointNodes(nA, nB), AccountVaultLedger.mergeCheckpointNodes(nB, nA), "merge(A, B) must equal merge(B, A)")
+        assertEquals(nA, AccountVaultLedger.mergeCheckpointNodes(nA, nA), "merge(A, A) must equal A")
+        assertEquals(nC, AccountVaultLedger.mergeCheckpointNodes(nC, nC), "merge(C, C) must equal C")
+        val perms = listOf(
+            Triple(nA, nB, nC), Triple(nA, nC, nB),
+            Triple(nB, nA, nC), Triple(nB, nC, nA),
+            Triple(nC, nA, nB), Triple(nC, nB, nA),
+        )
+        val expectedTriple = AccountVaultLedger.mergeCheckpointNodes(AccountVaultLedger.mergeCheckpointNodes(nA, nB), nC)
+        for ((x, y, z) in perms) {
+            assertEquals(expectedTriple, AccountVaultLedger.mergeCheckpointNodes(AccountVaultLedger.mergeCheckpointNodes(x, y), z), "Left-associated merge must be order-independent")
+            assertEquals(expectedTriple, AccountVaultLedger.mergeCheckpointNodes(x, AccountVaultLedger.mergeCheckpointNodes(y, z)), "Right-associated merge must be associative")
+        }
+
+        // --- 2. P1-02 (end-to-end ledger convergence) + P2-01 (no repeated full re-download across 3 syncs) ---
+        val server = FakePikPakServer()
+        val anchor = server.addFolder("VaultR22")
+        val work1 = Files.createTempDirectory("piko-r22-1").toFile()
+        val work2 = Files.createTempDirectory("piko-r22-2").toFile()
+        val tmpDir = Files.createTempDirectory("piko-r22-tmp").toFile()
+        try {
+            val http = server.httpClient()
+            val provider1 = server.provider(makeClient(http, acct))
+            val provider2 = server.provider(makeClient(http, acct))
+            val downloads1 = AtomicInteger(0)
+            val repo1 = object : PikoDriveRepository(provider1, MemoryPreferences(), durableDatabaseFactory = DesktopPikoTreeDatabaseFactory(work1)) {
+                override suspend fun uploadBytes(parentId: String, name: String, bytes: ByteArray): Result<String> = runCatching {
+                    server.addFile(name, parentId, content = bytes).id
+                }
+                override suspend fun uploadFile(parentId: String, name: String, sourcePath: kotlinx.io.files.Path, size: Long): Result<String> = runCatching {
+                    val bytes = SystemFileSystem.source(sourcePath).buffered().use { it.readByteArray() }
+                    server.addFile(name, parentId, content = bytes).id
+                }
+                override suspend fun downloadToFile(fileId: String, destPath: kotlinx.io.files.Path): Result<Long> {
+                    downloads1.incrementAndGet()
+                    return super.downloadToFile(fileId, destPath)
+                }
+            }
+            val repo2 = object : PikoDriveRepository(provider2, MemoryPreferences(), durableDatabaseFactory = DesktopPikoTreeDatabaseFactory(work2)) {
+                override suspend fun uploadBytes(parentId: String, name: String, bytes: ByteArray): Result<String> = runCatching {
+                    server.addFile(name, parentId, content = bytes).id
+                }
+                override suspend fun uploadFile(parentId: String, name: String, sourcePath: kotlinx.io.files.Path, size: Long): Result<String> = runCatching {
+                    val bytes = SystemFileSystem.source(sourcePath).buffered().use { it.readByteArray() }
+                    server.addFile(name, parentId, content = bytes).id
+                }
+            }
+            val ledger1 = repo1.vaultLedger!!
+            val ledger2 = repo2.vaultLedger!!
+            try {
+                val tieCovered = listOf("actX-1-111111111111", "actX-2-222222222222")
+                val tieLeaves = listOf("actX-2-222222222222")
+                val tieA = VaultCheckpointNode("nTie", false, anchor.id, "original_state.mp4", 10L, "GTIE", createdAt = 100L, updatedAt = 200L, updatedClock = 200L, updatedActor = "X")
+                val tieB = VaultCheckpointNode("nTie", false, anchor.id, "renamed_state.mp4", 10L, "GTIE", createdAt = 100L, updatedAt = 200L, updatedClock = 200L, updatedActor = "X")
+                val snapTieA = VaultCheckpointSnapshot(1, 300L, "actA", 300L, tieCovered, tieLeaves, listOf(tieA), AccountVaultLedger.computeSnapshotDigest(300L, "actA", tieCovered, tieLeaves, listOf(tieA)))
+                val snapTieB = VaultCheckpointSnapshot(1, 300L, "actB", 300L, tieCovered, tieLeaves, listOf(tieB), AccountVaultLedger.computeSnapshotDigest(300L, "actB", tieCovered, tieLeaves, listOf(tieB)))
+                val pTieA = kotlinx.io.files.Path(tmpDir.resolve("tieA.json").absolutePath)
+                val pTieB = kotlinx.io.files.Path(tmpDir.resolve("tieB.json").absolutePath)
+                val bTieA = AccountVaultLedger.encodeSnapshot(snapTieA).encodeToByteArray()
+                val bTieB = AccountVaultLedger.encodeSnapshot(snapTieB).encodeToByteArray()
+                SystemFileSystem.sink(pTieA).buffered().use { it.write(bTieA) }
+                SystemFileSystem.sink(pTieB).buffered().use { it.write(bTieB) }
+                val tieNameA = "${VaultOpsSync.SNAPSHOT_PREFIX}0000000000000300-actA-${snapTieA.digest.take(12)}.json"
+                val tieNameB = "${VaultOpsSync.SNAPSHOT_PREFIX}0000000000000300-actB-${snapTieB.digest.take(12)}.json"
+
+                // Device 1 applies A then B; Device 2 applies B then A -> MUST converge to identical node & digest!
+                ledger1.applyCheckpointSnapshotFile(acct, pTieA, remoteFileName = tieNameA, remoteFileId = "tieIdA", remoteSizeBytes = bTieA.size.toLong()).getOrThrow()
+                ledger1.applyCheckpointSnapshotFile(acct, pTieB, remoteFileName = tieNameB, remoteFileId = "tieIdB", remoteSizeBytes = bTieB.size.toLong()).getOrThrow()
+                ledger2.applyCheckpointSnapshotFile(acct, pTieB, remoteFileName = tieNameB, remoteFileId = "tieIdB", remoteSizeBytes = bTieB.size.toLong()).getOrThrow()
+                ledger2.applyCheckpointSnapshotFile(acct, pTieA, remoteFileName = tieNameA, remoteFileId = "tieIdA", remoteSizeBytes = bTieA.size.toLong()).getOrThrow()
+                assertEquals(ledger1.activeNodesSnapshot()["nTie"]?.name, ledger2.activeNodesSnapshot()["nTie"]?.name, "Swapped merge order on identical (clock, actor) MUST converge to same node state")
+                assertEquals("renamed_state.mp4", ledger1.activeNodesSnapshot()["nTie"]?.name)
+                assertEquals(ledger1.checkpointMeta(acct)!!.digest, ledger2.checkpointMeta(acct)!!.digest, "Swapped merge order MUST converge to identical checkpoint digest")
+
+                // P2-01: Put both divergent snapshots on remote, run 3 consecutive syncNow() rounds ->
+                // divergent snapshot is downloaded ONCE, NEVER deleted, and NOT re-downloaded on rounds 2 & 3!
+                val pikoDir = server.addFolder(".piko")
+                val opsDir = server.addFolder(VaultOpsSync.SUBFOLDER_NAME, pikoDir.id)
+                val remTieA = server.addFile(tieNameA, opsDir.id, content = bTieA)
+                val remTieB = server.addFile(tieNameB, opsDir.id, content = bTieB)
+                val syncP201 = VaultOpsSync(provider1, repo1, scope, MutableStateFlow(true), pushDelayMs = 50_000L, compactionThreshold = 512, useGzipSnapshots = true, autoMigrateUncompressedSnapshot = false)
+                downloads1.set(0)
+                assertTrue(syncP201.syncNow())
+                val dlAfterRound1 = downloads1.get()
+                assertTrue(dlAfterRound1 >= 1, "Round 1 must verify remote snapshots with actual server fileIds")
+                assertTrue(syncP201.syncNow())
+                assertTrue(syncP201.syncNow())
+                assertEquals(dlAfterRound1, downloads1.get(), "Rounds 2 & 3 MUST NOT repeatedly re-download non-prunable divergent snapshots!")
+                val remainingTieIds = server.children(opsDir.id).map { it.id }.toSet()
+                assertTrue(remTieA.id in remainingTieIds && remTieB.id in remainingTieIds, "Divergent equal-covered snapshots must remain preserved on remote")
+            } finally {
+                repo1.durableStore?.close()
+                repo2.durableStore?.close()
+            }
+
+            // --- 3. P1-01 (full syncNow integration): concurrent divergent equal-covered snapshot uploaded during compaction MUST NOT be deleted ---
+            val serverConc = FakePikPakServer()
+            val anchorConc = serverConc.addFolder("VaultConc")
+            val workConc = Files.createTempDirectory("piko-r22-conc").toFile()
+            try {
+                val httpConc = serverConc.httpClient()
+                val provConc = serverConc.provider(makeClient(httpConc, acct))
+                val pikoConc = serverConc.addFolder(".piko")
+                val opsConc = serverConc.addFolder(VaultOpsSync.SUBFOLDER_NAME, pikoConc.id)
+                var injectConcurrentB: (() -> Unit)? = null
+                val repoConc = object : PikoDriveRepository(provConc, MemoryPreferences(), durableDatabaseFactory = DesktopPikoTreeDatabaseFactory(workConc)) {
+                    override suspend fun uploadBytes(parentId: String, name: String, bytes: ByteArray): Result<String> = runCatching {
+                        serverConc.addFile(name, parentId, content = bytes).id
+                    }
+                    override suspend fun uploadFile(parentId: String, name: String, sourcePath: kotlinx.io.files.Path, size: Long): Result<String> = runCatching {
+                        // Peer B uploads divergent equal-covered snapshot right between A's first listFiles and post-upload listFiles!
+                        injectConcurrentB?.invoke()
+                        injectConcurrentB = null
+                        val bytes = SystemFileSystem.source(sourcePath).buffered().use { it.readByteArray() }
+                        serverConc.addFile(name, parentId, content = bytes).id
+                    }
+                }
+                val ledgerConc = repoConc.vaultLedger!!
+                try {
+                    val cov = listOf("actZ-1-111111111111")
+                    val nodeA = VaultCheckpointNode("nConc", false, anchorConc.id, "state_from_A.mp4", 10L, "GCONC", createdAt = 100L, updatedAt = 200L, updatedClock = 200L, updatedActor = "X")
+                    val nodeB = VaultCheckpointNode("nConc", false, anchorConc.id, "zz_state_from_B.mp4", 10L, "GCONC", createdAt = 100L, updatedAt = 200L, updatedClock = 200L, updatedActor = "X")
+                    // Give A actorId "actZ" (higher canonical sort than B's "actA") so A's .json.gz wins global election!
+                    val snapA = VaultCheckpointSnapshot(1, 500L, "actZ", 500L, cov, cov, listOf(nodeA), AccountVaultLedger.computeSnapshotDigest(500L, "actZ", cov, cov, listOf(nodeA)))
+                    val snapB = VaultCheckpointSnapshot(1, 500L, "actA", 500L, cov, cov, listOf(nodeB), AccountVaultLedger.computeSnapshotDigest(500L, "actA", cov, cov, listOf(nodeB)))
+                    val nameAPlain = "${VaultOpsSync.SNAPSHOT_PREFIX}0000000000000500-actZ-${snapA.digest.take(12)}.json"
+                    val nameBPlain = "${VaultOpsSync.SNAPSHOT_PREFIX}0000000000000500-actA-${snapB.digest.take(12)}.json"
+                    val bytesA = AccountVaultLedger.encodeSnapshot(snapA).encodeToByteArray()
+                    val bytesB = AccountVaultLedger.encodeSnapshot(snapB).encodeToByteArray()
+                    val remA = serverConc.addFile(nameAPlain, opsConc.id, content = bytesA)
+                    val pA = kotlinx.io.files.Path(tmpDir.resolve("concA.json").absolutePath)
+                    SystemFileSystem.sink(pA).buffered().use { it.write(bytesA) }
+                    ledgerConc.applyCheckpointSnapshotFile(acct, pA, remoteFileName = nameAPlain, remoteFileId = remA.id, remoteSizeBytes = bytesA.size.toLong()).getOrThrow()
+
+                    var concurrentBId = ""
+                    injectConcurrentB = {
+                        concurrentBId = serverConc.addFile(nameBPlain, opsConc.id, content = bytesB).id
+                    }
+
+                    val syncConc = VaultOpsSync(provConc, repoConc, scope, MutableStateFlow(true), pushDelayMs = 50_000L, compactionThreshold = 512, useGzipSnapshots = true, autoMigrateUncompressedSnapshot = true)
+                    assertTrue(syncConc.syncNow())
+                    assertTrue(concurrentBId.isNotBlank(), "Concurrent peer B snapshot must have been uploaded mid-compaction")
+                    val filesAfterRound1 = serverConc.children(opsConc.id).map { it.id }.toSet()
+                    assertTrue(concurrentBId in filesAfterRound1, "P1-01: Compaction MUST NOT delete a concurrently uploaded divergent peer snapshot!")
+
+                    // Next normal sync round pulls & merges peer B deterministically and STILL preserves peer B!
+                    assertTrue(syncConc.syncNow())
+                    assertEquals("zz_state_from_B.mp4", ledgerConc.activeNodesSnapshot()["nConc"]?.name, "Next sync must pull and deterministically merge concurrent peer B")
+                    val filesAfterRound2 = serverConc.children(opsConc.id).map { it.id }.toSet()
+                    assertTrue(concurrentBId in filesAfterRound2, "Divergent peer B snapshot must still be preserved after merge")
+                } finally {
+                    repoConc.durableStore?.close()
+                }
+            } finally {
+                workConc.deleteRecursively()
+            }
+
+            // --- 4. P1-03 (full syncNow integration): legacy v1.8.2 upgrade (EMPTY verified_remote_snapshots_v1) + interrupted GZIP migration MUST recover and prune legacy .json ---
+            // --- 5. P2-NEW-02: winner changes mid-flight before delete -> confirmCanonicalWinnerBeforeDelete aborts delete ---
+            // --- 6. P2-NEW-01: default compactionThreshold=64 IntegrityDrift enforces 10-minute backoff ---
+            val serverLeg = FakePikPakServer()
+            val anchorLeg = serverLeg.addFolder("VaultLegacy")
+            val workLeg = Files.createTempDirectory("piko-r22-leg").toFile()
+            try {
+                val httpLeg = serverLeg.httpClient()
+                val provLeg = serverLeg.provider(makeClient(httpLeg, acct))
+                val pikoLeg = serverLeg.addFolder(".piko")
+                val opsLeg = serverLeg.addFolder(VaultOpsSync.SUBFOLDER_NAME, pikoLeg.id)
+                var onNextDownload: (() -> Unit)? = null
+                val uploadCountLeg = AtomicInteger(0)
+                val repoLeg = object : PikoDriveRepository(provLeg, MemoryPreferences(), durableDatabaseFactory = DesktopPikoTreeDatabaseFactory(workLeg)) {
+                    override suspend fun uploadBytes(parentId: String, name: String, bytes: ByteArray): Result<String> = runCatching {
+                        serverLeg.addFile(name, parentId, content = bytes).id
+                    }
+                    override suspend fun uploadFile(parentId: String, name: String, sourcePath: kotlinx.io.files.Path, size: Long): Result<String> = runCatching {
+                        uploadCountLeg.incrementAndGet()
+                        val bytes = SystemFileSystem.source(sourcePath).buffered().use { it.readByteArray() }
+                        serverLeg.addFile(name, parentId, content = bytes).id
+                    }
+                    override suspend fun downloadToFile(fileId: String, destPath: kotlinx.io.files.Path): Result<Long> {
+                        val res = super.downloadToFile(fileId, destPath)
+                        onNextDownload?.invoke()
+                        onNextDownload = null
+                        return res
+                    }
+                }
+                val ledgerLeg = repoLeg.vaultLedger!!
+                try {
+                    val covLeg = listOf("actLeg-1-111111111111")
+                    val nodeLeg = VaultCheckpointNode("nLeg", false, anchorLeg.id, "legacy.mp4", 42L, "GLEG", createdAt = 100L, updatedAt = 100L, updatedClock = 100L, updatedActor = "actLeg")
+                    val snapLeg = VaultCheckpointSnapshot(1, 600L, "actLeg", 600L, covLeg, covLeg, listOf(nodeLeg), AccountVaultLedger.computeSnapshotDigest(600L, "actLeg", covLeg, covLeg, listOf(nodeLeg)))
+                    val legPlainName = "${VaultOpsSync.SNAPSHOT_PREFIX}0000000000000600-actLeg-${snapLeg.digest.take(12)}.json"
+                    val legGzName = "${VaultOpsSync.SNAPSHOT_PREFIX}0000000000000600-actLeg-${snapLeg.digest.take(12)}.json.gz"
+                    // Simulate pre-v1.8.3 (a6f40f21) local state: checkpoint retired via legacy path with ZERO verified_remote_snapshots_v1!
+                    ledgerLeg.applyCheckpointSnapshot(acct, snapLeg, remoteFileName = legPlainName).getOrThrow()
+                    val dbLeg = repoLeg.durableStore!!.databaseFor(acct)!!
+                    dbLeg.execute("DELETE FROM vault_ledger_meta WHERE key = 'verified_remote_snapshots_v1'")
+                    assertEquals(
+                        0L,
+                        dbLeg.query("SELECT COUNT(*) FROM vault_ledger_meta WHERE key = 'verified_remote_snapshots_v1'").use { c -> if (c.next()) c.long(0) ?: 0L else 0L },
+                        "Precondition: upgraded legacy DB must have zero verified_remote_snapshots_v1 records",
+                    )
+
+                    // Export valid .json.gz and put BOTH legacy .json and unverified .json.gz on remote (crashed migration)
+                    val pLegGz = kotlinx.io.files.Path(tmpDir.resolve("leg.json.gz").absolutePath)
+                    ledgerLeg.exportCheckpointSnapshotToFile(acct, pLegGz, minSyncedBatches = 0, compressGzip = true)!!
+                    val legPlainBytes = AccountVaultLedger.encodeSnapshot(snapLeg).encodeToByteArray()
+                    val legGzBytes = SystemFileSystem.source(pLegGz).buffered().use { it.readByteArray() }
+                    val remLegPlain = serverLeg.addFile(legPlainName, opsLeg.id, content = legPlainBytes)
+                    val remLegGz = serverLeg.addFile(legGzName, opsLeg.id, content = legGzBytes)
+
+                    // First test P2-NEW-02: while recovering, a strictly higher-ordered canonical winner appears before delete -> MUST abort delete!
+                    val snapHigher = VaultCheckpointSnapshot(1, 700L, "actLeg", 700L, covLeg, covLeg, listOf(nodeLeg), AccountVaultLedger.computeSnapshotDigest(700L, "actLeg", covLeg, covLeg, listOf(nodeLeg)))
+                    val higherName = "${VaultOpsSync.SNAPSHOT_PREFIX}0000000000000700-actLeg-${snapHigher.digest.take(12)}.json.gz"
+                    var injectedHigherId = ""
+                    onNextDownload = {
+                        injectedHigherId = serverLeg.addFile(higherName, opsLeg.id, content = legGzBytes).id
+                    }
+                    val syncLeg = VaultOpsSync(provLeg, repoLeg, scope, MutableStateFlow(true), pushDelayMs = 50_000L, useGzipSnapshots = true, autoMigrateUncompressedSnapshot = true)
+                    assertTrue(syncLeg.syncNow())
+                    assertTrue(injectedHigherId.isNotBlank())
+                    val idsAfterWinnerShift = serverLeg.children(opsLeg.id).map { it.id }.toSet()
+                    assertTrue(remLegPlain.id in idsAfterWinnerShift && remLegGz.id in idsAfterWinnerShift, "P2-NEW-02: winner change before batchDelete MUST abort remote deletion!")
+
+                    // Now remove the injected higher placeholder and clear verified records to test clean P1-03 legacy recovery!
+                    provLeg.currentClient.value!!.batchDelete(listOf(injectedHigherId))
+                    dbLeg.execute("DELETE FROM vault_ledger_meta WHERE key = 'verified_remote_snapshots_v1'")
+                    assertTrue(syncLeg.syncNow())
+                    val snapsAfterLegRecovery = serverLeg.children(opsLeg.id).filter { it.name.startsWith(VaultOpsSync.SNAPSHOT_PREFIX) }.map { it.name }
+                    assertEquals(listOf(legGzName), snapsAfterLegRecovery, "P1-03: legacy DB upgrade with interrupted GZIP migration MUST verify both files and prune legacy .json!")
+
+                    // Finally test P2-NEW-01: default threshold (64) IntegrityDrift enforces 10-minute backoff!
+                    provLeg.currentClient.value!!.batchDelete(listOf(remLegGz.id))
+                    serverLeg.addFile(legPlainName, opsLeg.id, content = legPlainBytes)
+                    dbLeg.execute("UPDATE vault_nodes SET name = 'DRIFTED' WHERE node_id = 'nLeg'")
+                    uploadCountLeg.set(0)
+                    assertTrue(syncLeg.syncNow()) // hits IntegrityDrift -> records 10-min backoff
+                    assertEquals(0, uploadCountLeg.get(), "IntegrityDrift must abort before uploading")
+                    // Fix vault_nodes immediately and re-run within 10 minutes: backoff MUST suppress re-export!
+                    dbLeg.execute("UPDATE vault_nodes SET name = 'legacy.mp4' WHERE node_id = 'nLeg'")
+                    assertTrue(syncLeg.syncNow())
+                    assertEquals(0, uploadCountLeg.get(), "P2-NEW-01: consecutive sync within 10-min backoff MUST NOT re-run expensive compaction export")
+                } finally {
+                    repoLeg.durableStore?.close()
+                }
+            } finally {
+                workLeg.deleteRecursively()
+            }
+        } finally {
+            work1.deleteRecursively()
+            work2.deleteRecursively()
+            tmpDir.deleteRecursively()
+        }
+    }
 }

@@ -44,6 +44,7 @@ private const val REAL_PARENT_PREFIX = "real:"
 private const val META_KEY_STATS_VERSION = "stats_schema_version"
 private const val META_KEY_APPLIED_SNAPSHOTS = "applied_snapshot_files"
 private const val META_KEY_VERIFIED_REMOTE_SNAPSHOTS = "verified_remote_snapshots_v1"
+private const val META_KEY_CHECKPOINT_NODES_DIGEST = "checkpoint_nodes_digest_v1"
 private const val CURRENT_STATS_VERSION = "1"
 private const val MAX_TRACKED_APPLIED_SNAPSHOTS = 128
 private const val MAX_TRACKED_VERIFIED_SNAPSHOTS = 128
@@ -202,6 +203,7 @@ data class VerifiedRemoteSnapshot(
     val sizeBytes: Long,
     val contentHash: String = "",
     val logicalDigest: String,
+    val prunable: Boolean = true,
 )
 
 sealed interface CheckpointExportResult {
@@ -2412,7 +2414,16 @@ class AccountVaultLedger(
         val db = store.databaseFor(account) ?: return@withPikoLock false
         val verifiedList = loadVerifiedRemoteSnapshotsInDb(db)
         if (remoteFileId.isNotBlank()) {
-            if (matchesVerifiedSnapshot(verifiedList, remoteFileId, remoteFileName, remoteSizeBytes, remoteContentHash, expectedLogicalDigest = null)) {
+            if (matchesVerifiedSnapshot(
+                    verifiedList = verifiedList,
+                    fileId = remoteFileId,
+                    fileName = remoteFileName,
+                    sizeBytes = remoteSizeBytes,
+                    contentHash = remoteContentHash,
+                    expectedLogicalDigest = null,
+                    requirePrunable = false,
+                )
+            ) {
                 return@withPikoLock true
             }
             // P1-01 guard: if we previously verified a DIFFERENT remote object (different fileId,
@@ -2461,13 +2472,15 @@ class AccountVaultLedger(
             sizeBytes = sizeBytes,
             contentHash = contentHash,
             expectedLogicalDigest = expectedLogicalDigest,
+            requirePrunable = true,
         )
     }
 
     /**
      * Returns true ONLY when the exact remote snapshot object `(fileId, fileName, sizeBytes, contentHash)`
-     * was previously physically verified & merged into the monotonically growing local checkpoint,
-     * proving its covered batch set is a subset of the current checkpoint without re-downloading.
+     * was previously physically verified & merged into the monotonically growing local checkpoint
+     * WITHOUT unresolved equal-covered divergence (`prunable == true`), proving its covered batch
+     * set is safely superseded by the current checkpoint without re-downloading.
      * Never authorizes deletion by filename alone.
      */
     fun isSnapshotProvenCoveredByCurrentCheckpoint(
@@ -2487,7 +2500,32 @@ class AccountVaultLedger(
             sizeBytes = sizeBytes,
             contentHash = contentHash,
             expectedLogicalDigest = null,
+            requirePrunable = true,
         )
+    }
+
+    /**
+     * Returns true when this exact remote snapshot object was already verified and merged as a
+     * non-prunable divergent snapshot (`prunable == false`), allowing callers to skip redundant
+     * re-downloads while still refusing to delete it.
+     */
+    fun isSnapshotMarkedNonPrunable(
+        account: String,
+        fileId: String,
+        fileName: String,
+        sizeBytes: Long,
+        contentHash: String = "",
+    ): Boolean = withPikoLock(lock) {
+        val db = store.databaseFor(account) ?: return@withPikoLock false
+        if (fileId.isBlank() || sizeBytes <= 0L) return@withPikoLock false
+        loadVerifiedRemoteSnapshotsInDb(db).any { v ->
+            !v.prunable &&
+                v.fileId == fileId &&
+                v.fileName == fileName &&
+                v.sizeBytes > 0L &&
+                v.sizeBytes == sizeBytes &&
+                (contentHash.isBlank() || v.contentHash.isBlank() || v.contentHash.equals(contentHash, ignoreCase = true))
+        }
     }
 
     fun diagnosticsSnapshot(account: String): VaultLedgerDiagnostics? = withPikoLock(lock) {
@@ -2807,7 +2845,7 @@ class AccountVaultLedger(
                             true
                         } else {
                             val stagedNodesDigest = computeNodesOnlyDigestFromTableInTx(db, "vault_checkpoint_staging")
-                            val currentNodesDigest = computeNodesOnlyDigestFromTableInTx(db, "vault_checkpoint_nodes")
+                            val currentNodesDigest = getOrComputeCheckpointNodesOnlyDigestInTx(db, currentMeta)
                             stagedNodesDigest.equals(currentNodesDigest, ignoreCase = true)
                         }
                         if (nodeStatesIdentical) {
@@ -2844,7 +2882,7 @@ class AccountVaultLedger(
                         currentMeta = currentMeta,
                         incomingMeta = incomingMeta,
                         remoteFileName = remoteFileName,
-                        verifiedRecord = if (divergentEqualCovered) null else verifiedRecord,
+                        verifiedRecord = if (divergentEqualCovered) verifiedRecord?.copy(prunable = false) else verifiedRecord,
                         forceMerge = divergentEqualCovered,
                     )
                 }
@@ -2873,13 +2911,24 @@ class AccountVaultLedger(
     }
 
     /**
-     * Verifies a peer snapshot file streamingly via SQLite staging and checks whether all of its
-     * covered batch IDs are strictly contained in [coveredSet] (used by concurrent compaction guard).
+     * Unified pruning-coverage verifier for peer/legacy snapshot files (used by both compaction
+     * and interrupted migration recovery). Streams [filePath] into SQLite staging and requires:
+     * 1. `header.coveredBatchIds` are all in [coveredSet];
+     * 2. Full canonical snapshot digest matches `header.digest`;
+     * 3. When `header.coveredBatchIds.size == coveredSet.size` (equal covered set), canonical
+     *    nodes-only digest MUST equal the reference table's nodes-only digest (blocking deletion
+     *    of any divergent equal-covered snapshot);
+     * 4. Optionally persists a `prunable = true` [VerifiedRemoteSnapshot] entry once verified.
      */
     suspend fun verifySnapshotFileStrictlyCoveredBy(
         account: String,
         filePath: Path,
         coveredSet: Set<String>,
+        useActiveNodesAsReference: Boolean = false,
+        recordRemoteFileId: String? = null,
+        recordRemoteFileName: String? = null,
+        recordRemoteSizeBytes: Long = 0L,
+        recordRemoteContentHash: String = "",
     ): Boolean = withContext(Dispatchers.Default) {
         withPikoLock(lock) {
             val db = store.databaseFor(account) ?: return@withPikoLock false
@@ -2901,7 +2950,40 @@ class AccountVaultLedger(
                             coveredBatchIds = header.coveredBatchIds,
                             leafBatchIds = header.leafBatchIds,
                         )
-                        covered = expected.equals(header.digest, ignoreCase = true)
+                        if (expected.equals(header.digest, ignoreCase = true)) {
+                            val equalCoveredSet = header.coveredBatchIds.toHashSet().size == coveredSet.size
+                            val nodesMatch = if (!equalCoveredSet) {
+                                true
+                            } else {
+                                val stagedNodesDigest = computeNodesOnlyDigestFromTableInTx(db, "vault_checkpoint_staging")
+                                val refNodesDigest = if (useActiveNodesAsReference) {
+                                    computeNodesOnlyDigestFromTableInTx(db, "vault_nodes")
+                                } else {
+                                    loadCheckpointMetaInDb(db)?.let { getOrComputeCheckpointNodesOnlyDigestInTx(db, it) }
+                                }
+                                refNodesDigest != null && stagedNodesDigest.equals(refNodesDigest, ignoreCase = true)
+                            }
+                            if (nodesMatch) {
+                                covered = true
+                                if (!recordRemoteFileId.isNullOrBlank() &&
+                                    !recordRemoteFileName.isNullOrBlank() &&
+                                    recordRemoteSizeBytes > 0L
+                                ) {
+                                    recordAppliedSnapshotFileInTx(db, recordRemoteFileName)
+                                    recordVerifiedRemoteSnapshotInTx(
+                                        db,
+                                        VerifiedRemoteSnapshot(
+                                            fileId = recordRemoteFileId,
+                                            fileName = recordRemoteFileName,
+                                            sizeBytes = recordRemoteSizeBytes,
+                                            contentHash = recordRemoteContentHash,
+                                            logicalDigest = header.digest,
+                                            prunable = true,
+                                        ),
+                                    )
+                                }
+                            }
+                        }
                     }
                     db.execute("DELETE FROM vault_checkpoint_staging")
                 }
@@ -3160,13 +3242,14 @@ class AccountVaultLedger(
         val mergedCovered = LinkedHashSet<String>().apply {
             addAll(a.coveredBatchIds)
             addAll(b.coveredBatchIds)
-        }.toList()
+        }.sorted()
         val mergedLeaves = LinkedHashSet<String>().apply {
             addAll(a.leafBatchIds)
             addAll(b.leafBatchIds)
-        }.toList()
+        }.sorted()
 
-        // Stream incoming staged nodes and merge conflict-free into vault_checkpoint_nodes.
+        // Stream incoming staged nodes and merge conflict-free into vault_checkpoint_nodes
+        // using the commutative, associative, idempotent total-order join.
         db.query(
             """
             SELECT node_id, kind, parent_ref, name, size, gcid, source, meta_json, restored_file_id,
@@ -3180,40 +3263,7 @@ class AccountVaultLedger(
                 val resolved = if (existing == null) {
                     incoming
                 } else {
-                    val winner = if (compareStamp(incoming.updatedClock, incoming.updatedActor, existing.updatedClock, existing.updatedActor) >= 0) {
-                        incoming
-                    } else {
-                        existing
-                    }
-                    val delWinner = if (compareStamp(
-                            incoming.deletedClock ?: 0L,
-                            incoming.deletedActor.orEmpty(),
-                            existing.deletedClock ?: 0L,
-                            existing.deletedActor.orEmpty(),
-                        ) >= 0
-                    ) {
-                        incoming
-                    } else {
-                        existing
-                    }
-                    // Preserve restore semantics: only apply a tombstone if its delete stamp is >= the
-                    // winning node's active update/restore stamp; an older delete must NEVER re-kill a
-                    // newer restore!
-                    val tombstoneWins = delWinner.deletedClock != null && (
-                        winner.deletedAt != null ||
-                            compareStamp(
-                                delWinner.deletedClock,
-                                delWinner.deletedActor.orEmpty(),
-                                winner.updatedClock,
-                                winner.updatedActor,
-                            ) >= 0
-                        )
-                    winner.copy(
-                        createdAt = minOf(existing.createdAt, incoming.createdAt),
-                        deletedAt = if (tombstoneWins) delWinner.deletedAt else null,
-                        deletedClock = if (tombstoneWins) delWinner.deletedClock else null,
-                        deletedActor = if (tombstoneWins) delWinner.deletedActor else null,
-                    )
+                    mergeCheckpointNodes(existing, incoming)
                 }
                 upsertCheckpointNodeInTx(db, "vault_checkpoint_nodes", resolved)
             }
@@ -4123,8 +4173,10 @@ class AccountVaultLedger(
         sizeBytes: Long,
         contentHash: String,
         expectedLogicalDigest: String?,
+        requirePrunable: Boolean = false,
     ): Boolean = verifiedList.any { v ->
-        v.fileId == fileId &&
+        (!requirePrunable || v.prunable) &&
+            v.fileId == fileId &&
             v.fileName == fileName &&
             v.sizeBytes > 0L &&
             sizeBytes > 0L &&
@@ -4181,6 +4233,32 @@ class AccountVaultLedger(
         tableName: String,
     ): String = VaultSnapshotStreaming.computeNodesOnlyDigestStreaming { consumer ->
         withCheckpointNodesCursor(db, tableName, "ORDER BY node_id ASC", consumer)
+    }
+
+    /**
+     * P2-02 optimization: caches the canonical nodes-only digest of `vault_checkpoint_nodes` in
+     * `vault_ledger_meta` keyed by `meta.digest`, avoiding redundant full-table scans on large
+     * million-node vaults when verifying equal-covered snapshots or recovery state.
+     */
+    private fun getOrComputeCheckpointNodesOnlyDigestInTx(
+        db: PikoTreeDatabase,
+        meta: VaultCheckpointMeta,
+    ): String {
+        val prefix = "${meta.digest}|"
+        val cached = db.scalarString(
+            "SELECT value FROM vault_ledger_meta WHERE key = ?",
+            listOf(META_KEY_CHECKPOINT_NODES_DIGEST),
+        )
+        if (cached != null && cached.startsWith(prefix, ignoreCase = true)) {
+            val value = cached.substring(prefix.length)
+            if (value.isNotBlank()) return value
+        }
+        val computed = computeNodesOnlyDigestFromTableInTx(db, "vault_checkpoint_nodes")
+        db.execute(
+            "INSERT OR REPLACE INTO vault_ledger_meta(key, value) VALUES (?, ?)",
+            listOf(META_KEY_CHECKPOINT_NODES_DIGEST, "$prefix$computed"),
+        )
+        return computed
     }
 
     private fun withCheckpointNodesCursor(
@@ -4829,6 +4907,67 @@ class AccountVaultLedger(
         private fun compareStamp(clockA: Long, actorA: String, clockB: Long, actorB: String): Int {
             val c = clockA.compareTo(clockB)
             return if (c != 0) c else actorA.compareTo(actorB)
+        }
+
+        private fun compareNullableString(a: String?, b: String?): Int {
+            val presence = (a != null).compareTo(b != null)
+            if (presence != 0) return presence
+            return if (a == null || b == null) 0 else a.compareTo(b)
+        }
+
+        private fun compareActiveState(a: VaultCheckpointNode, b: VaultCheckpointNode): Int {
+            compareStamp(a.updatedClock, a.updatedActor, b.updatedClock, b.updatedActor).let { if (it != 0) return it }
+            a.updatedAt.compareTo(b.updatedAt).let { if (it != 0) return it }
+            a.isFolder.compareTo(b.isFolder).let { if (it != 0) return it }
+            a.parentFolderId.compareTo(b.parentFolderId).let { if (it != 0) return it }
+            a.name.compareTo(b.name).let { if (it != 0) return it }
+            a.size.compareTo(b.size).let { if (it != 0) return it }
+            a.gcid.compareTo(b.gcid).let { if (it != 0) return it }
+            compareNullableString(a.source, b.source).let { if (it != 0) return it }
+            compareNullableString(a.restoredFileId, b.restoredFileId).let { if (it != 0) return it }
+            val metaA = a.meta?.let { json.encodeToString(VaultMediaMeta.serializer(), it) }
+            val metaB = b.meta?.let { json.encodeToString(VaultMediaMeta.serializer(), it) }
+            return compareNullableString(metaA, metaB)
+        }
+
+        private fun compareDeleteState(a: VaultCheckpointNode, b: VaultCheckpointNode): Int {
+            val clkA = a.deletedClock
+            val clkB = b.deletedClock
+            (clkA != null).compareTo(clkB != null).let { if (it != 0) return it }
+            if (clkA == null || clkB == null) return 0
+            compareStamp(
+                clkA,
+                a.deletedActor.orEmpty(),
+                clkB,
+                b.deletedActor.orEmpty(),
+            ).let { if (it != 0) return it }
+            val atA = a.deletedAt
+            val atB = b.deletedAt
+            (atA != null).compareTo(atB != null).let { if (it != 0) return it }
+            return if (atA == null || atB == null) 0 else atA.compareTo(atB)
+        }
+
+        /**
+         * Commutative, associative, idempotent join of two [VaultCheckpointNode] versions.
+         * Uses a strict total order over active fields when `(updatedClock, updatedActor)` ties
+         * and keeps a tombstone iff its delete stamp is >= the winning active stamp.
+         */
+        internal fun mergeCheckpointNodes(a: VaultCheckpointNode, b: VaultCheckpointNode): VaultCheckpointNode {
+            val winner = if (compareActiveState(a, b) >= 0) a else b
+            val delWinner = if (compareDeleteState(a, b) >= 0) a else b
+            val tombstoneWins = delWinner.deletedClock != null &&
+                compareStamp(
+                    delWinner.deletedClock,
+                    delWinner.deletedActor.orEmpty(),
+                    winner.updatedClock,
+                    winner.updatedActor,
+                ) >= 0
+            return winner.copy(
+                createdAt = minOf(a.createdAt, b.createdAt),
+                deletedAt = if (tombstoneWins) delWinner.deletedAt else null,
+                deletedClock = if (tombstoneWins) delWinner.deletedClock else null,
+                deletedActor = if (tombstoneWins) delWinner.deletedActor else null,
+            )
         }
     }
 }

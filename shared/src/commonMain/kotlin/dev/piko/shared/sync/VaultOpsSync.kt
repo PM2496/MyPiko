@@ -605,12 +605,18 @@ class VaultOpsSync(
     }
 
     /**
-     * P1-NEW-01 recovery: if a previous `.json -> .json.gz` migration uploaded a canonical
-     * `.json.gz` and exited before recording physical verification (so both `.json` and `.json.gz`
-     * coexist on remote), stream-download & physically verify the `.json.gz` once so
-     * [pruneRedundantRemoteHistory] can safely remove the superseded legacy `.json`.
-     * If `.json.gz` is corrupted, verification fails cleanly, records per-account backoff, and
-     * leaves the valid legacy `.json` untouched.
+     * P1-NEW-01 + P1-03 recovery: if a previous `.json -> .json.gz` migration uploaded a canonical
+     * `.json.gz` and exited before completing local verification/cleanup (so both `.json` and
+     * `.json.gz` coexist on remote), this function:
+     * 1. Stream-downloads & physically verifies the canonical `.json.gz` winner if unverified.
+     * 2. Once `.json.gz` is physically verified (`prunable == true`), checks any coexisting legacy
+     *    `.json` snapshots that lack a `verified_remote_snapshots_v1` entry (e.g. upgraded from
+     *    older versions prior to physical tracking) and stream-verifies each once via the unified
+     *    [AccountVaultLedger.verifySnapshotFileStrictlyCoveredBy] (requiring matching full digest
+     *    and equal-covered nodes-only digest) before [pruneRedundantRemoteHistory] removes it.
+     *
+     * If either file is corrupt or has divergent node state, records per-account backoff and
+     * leaves the legacy `.json` untouched.
      */
     private suspend fun recoverUnverifiedMigratedGzipSnapshot(
         boundClient: PikPakClient,
@@ -623,12 +629,14 @@ class VaultOpsSync(
         if (isCompactionInBackoff(account)) return
         val meta = ledger.checkpointMeta(account) ?: return
         val completeSnapshots = remoteListing.filter(::isCompleteSnapshotFile)
-        val hasPlainSnapshot = completeSnapshots.any { !it.name.endsWith(GZIP_SNAPSHOT_SUFFIX) }
-        if (!hasPlainSnapshot) return
+        val plainSnapshots = completeSnapshots.filter { !it.name.endsWith(GZIP_SNAPSHOT_SUFFIX) }
+        if (plainSnapshots.isEmpty()) return
         val globalCanonical = completeSnapshots.maxWithOrNull(CANONICAL_SNAPSHOT_ORDER) ?: return
         val canonicalGzName = snapshotFileName(meta.logicalClock, meta.actorId, meta.digest, gzip = true)
         if (globalCanonical.name != canonicalGzName || globalCanonical.sizeBytes <= 0L) return
-        if (ledger.isRemoteSnapshotPhysicallyVerified(
+
+        // Step 1: ensure the winning canonical .json.gz is physically verified & prunable.
+        if (!ledger.isRemoteSnapshotPhysicallyVerified(
                 account = account,
                 fileId = globalCanonical.id,
                 fileName = globalCanonical.name,
@@ -637,45 +645,124 @@ class VaultOpsSync(
                 expectedLogicalDigest = meta.digest,
             )
         ) {
+            val tmpSnap = newTempSnapshotPath("recover-gz", gzip = true)
+            try {
+                val downloadedBytes = downloadRemoteToFile(boundClient, globalCanonical.id, tmpSnap)
+                    .logFailure(TAG, "VaultOpsSync[#$round] migration recovery download failed")
+                    .getOrNull()
+                if (downloadedBytes == null || downloadedBytes <= 0L || downloadedBytes != globalCanonical.sizeBytes) {
+                    recordCompactionFailure(account)
+                    PikoLog.w(
+                        TAG,
+                        "VaultOpsSync[#$round] migration recovery aborted: size mismatch (downloaded=$downloadedBytes, remote=${globalCanonical.sizeBytes})",
+                    )
+                    return
+                }
+                val verified = ledger.applyCheckpointSnapshotFile(
+                    account = account,
+                    filePath = tmpSnap,
+                    remoteFileName = globalCanonical.name,
+                    remoteFileId = globalCanonical.id,
+                    remoteSizeBytes = downloadedBytes,
+                    remoteContentHash = globalCanonical.hash,
+                )
+                if (verified.isFailure) {
+                    recordCompactionFailure(account)
+                    PikoLog.w(
+                        TAG,
+                        "VaultOpsSync[#$round] migration recovery verification failed for ${globalCanonical.name}; preserving legacy .json",
+                        verified.exceptionOrNull(),
+                    )
+                    return
+                }
+                PikoLog.i(
+                    TAG,
+                    "VaultOpsSync[#$round] migration recovery verified ${globalCanonical.name} ($downloadedBytes B)",
+                )
+            } finally {
+                deleteQuietly(tmpSnap)
+            }
+        }
+
+        // Re-confirm the canonical .json.gz is now physically verified (and not divergent/non-prunable).
+        val currentMeta = ledger.checkpointMeta(account) ?: return
+        if (!ledger.isRemoteSnapshotPhysicallyVerified(
+                account = account,
+                fileId = globalCanonical.id,
+                fileName = globalCanonical.name,
+                sizeBytes = globalCanonical.sizeBytes,
+                contentHash = globalCanonical.hash,
+                expectedLogicalDigest = currentMeta.digest,
+            )
+        ) {
             return
         }
 
-        val tmpSnap = newTempSnapshotPath("recover-gz", gzip = true)
-        try {
-            val downloadedBytes = downloadRemoteToFile(boundClient, globalCanonical.id, tmpSnap)
-                .logFailure(TAG, "VaultOpsSync[#$round] migration recovery download failed")
-                .getOrNull()
-            if (downloadedBytes == null || downloadedBytes <= 0L || downloadedBytes != globalCanonical.sizeBytes) {
-                recordCompactionFailure(account)
-                PikoLog.w(
-                    TAG,
-                    "VaultOpsSync[#$round] migration recovery aborted: size mismatch (downloaded=$downloadedBytes, remote=${globalCanonical.sizeBytes})",
+        // Step 2 (P1-03): if any coexisting legacy .json snapshot lacks physical verification
+        // (e.g. upgraded from a version before verified_remote_snapshots_v1 existed), stream-verify
+        // it once (full digest + equal-covered nodes-only digest) and persist its verification so
+        // pruneRedundantRemoteHistory can safely free cloud space after winner re-confirmation.
+        val currentCovered = currentMeta.coveredBatchIds.toHashSet()
+        for (legacy in plainSnapshots) {
+            if (legacy.id == globalCanonical.id) continue
+            if (ledger.isSnapshotProvenCoveredByCurrentCheckpoint(
+                    account = account,
+                    fileId = legacy.id,
+                    fileName = legacy.name,
+                    sizeBytes = legacy.sizeBytes,
+                    contentHash = legacy.hash,
                 )
-                return
+            ) {
+                continue
             }
-            val verified = ledger.applyCheckpointSnapshotFile(
-                account = account,
-                filePath = tmpSnap,
-                remoteFileName = globalCanonical.name,
-                remoteFileId = globalCanonical.id,
-                remoteSizeBytes = downloadedBytes,
-                remoteContentHash = globalCanonical.hash,
-            )
-            if (verified.isFailure) {
-                recordCompactionFailure(account)
-                PikoLog.w(
-                    TAG,
-                    "VaultOpsSync[#$round] migration recovery verification failed for ${globalCanonical.name}; preserving legacy .json",
-                    verified.exceptionOrNull(),
+            if (ledger.isSnapshotMarkedNonPrunable(
+                    account = account,
+                    fileId = legacy.id,
+                    fileName = legacy.name,
+                    sizeBytes = legacy.sizeBytes,
+                    contentHash = legacy.hash,
                 )
-            } else {
+            ) {
+                continue
+            }
+            val tmpLegacy = newTempSnapshotPath("recover-legacy", gzip = false)
+            try {
+                val legacyBytes = downloadRemoteToFile(boundClient, legacy.id, tmpLegacy)
+                    .logFailure(TAG, "VaultOpsSync[#$round] legacy snapshot verification download failed")
+                    .getOrNull()
+                if (legacyBytes == null || legacyBytes <= 0L || (legacy.sizeBytes > 0L && legacyBytes != legacy.sizeBytes)) {
+                    recordCompactionFailure(account)
+                    PikoLog.w(
+                        TAG,
+                        "VaultOpsSync[#$round] legacy snapshot recovery aborted: size mismatch (downloaded=$legacyBytes, remote=${legacy.sizeBytes})",
+                    )
+                    return
+                }
+                val legacyVerified = ledger.verifySnapshotFileStrictlyCoveredBy(
+                    account = account,
+                    filePath = tmpLegacy,
+                    coveredSet = currentCovered,
+                    useActiveNodesAsReference = false,
+                    recordRemoteFileId = legacy.id,
+                    recordRemoteFileName = legacy.name,
+                    recordRemoteSizeBytes = legacyBytes,
+                    recordRemoteContentHash = legacy.hash,
+                )
+                if (!legacyVerified) {
+                    recordCompactionFailure(account)
+                    PikoLog.w(
+                        TAG,
+                        "VaultOpsSync[#$round] legacy snapshot ${legacy.name} failed coverage/node-state verification; preserving",
+                    )
+                    return
+                }
                 PikoLog.i(
                     TAG,
-                    "VaultOpsSync[#$round] migration recovery verified ${globalCanonical.name} ($downloadedBytes B); ready to prune legacy .json",
+                    "VaultOpsSync[#$round] legacy snapshot ${legacy.name} ($legacyBytes B) verified against canonical .json.gz; ready to prune",
                 )
+            } finally {
+                deleteQuietly(tmpLegacy)
             }
-        } finally {
-            deleteQuietly(tmpSnap)
         }
     }
 
@@ -832,6 +919,7 @@ class VaultOpsSync(
         if (isCompactionInBackoff(account)) return
         val activeNodes = ledger.diagnosticsSnapshot(account)?.activeNodeCount ?: 0
         val completeBefore = remoteListing.filter(::isCompleteSnapshotFile)
+        val preCompactionSnapshotIds = completeBefore.mapTo(HashSet()) { it.id }
         val migratingUncompressed = useGzipSnapshots && autoMigrateUncompressedSnapshot &&
             completeBefore.any { !it.name.endsWith(GZIP_SNAPSHOT_SUFFIX) } &&
             completeBefore.none { it.name.endsWith(GZIP_SNAPSHOT_SUFFIX) } &&
@@ -900,12 +988,21 @@ class VaultOpsSync(
             if (canonicalSnap.id != confirmedSnap.id) return
 
             val coveredSet = meta.coveredBatchIds.toHashSet()
-            // Fast-path: older snapshots whose exact physical (id, name, size, hash) was already
-            // verified into our monotonically growing checkpoint are provably strictly covered
-            // without re-downloading. Any unverified or replaced file is stream-verified on disk.
+            // P1-01 guard: NEVER delete a peer snapshot that appeared concurrently after our initial
+            // remote listing (it has not been pulled/merged through applyCheckpointSnapshotFile yet!).
+            // For pre-existing unverified snapshots (e.g. legacy .json upgraded from older version),
+            // require unified coverage + equal-covered nodes-only digest verification before pruning.
             val obsoleteSnapshots = ArrayList<String>()
             for (other in completeSnapshots) {
                 if (other.id == confirmedSnap.id) continue
+                if (other.id !in preCompactionSnapshotIds) {
+                    PikoLog.i(
+                        TAG,
+                        "VaultOpsSync[#$round] compaction deferred remote cleanup: concurrent peer snapshot ${other.name} appeared during upload",
+                    )
+                    shouldBackoffOnAbort = false
+                    return
+                }
                 if (ledger.isSnapshotProvenCoveredByCurrentCheckpoint(
                         account = account,
                         fileId = other.id,
@@ -917,11 +1014,32 @@ class VaultOpsSync(
                     obsoleteSnapshots += other.id
                     continue
                 }
+                if (ledger.isSnapshotMarkedNonPrunable(
+                        account = account,
+                        fileId = other.id,
+                        fileName = other.name,
+                        sizeBytes = other.sizeBytes,
+                        contentHash = other.hash,
+                    )
+                ) {
+                    PikoLog.i(
+                        TAG,
+                        "VaultOpsSync[#$round] compaction deferred remote cleanup: peer snapshot ${other.name} is marked non-prunable",
+                    )
+                    shouldBackoffOnAbort = false
+                    return
+                }
                 val tmpPeer = newTempSnapshotPath("peer", gzip = other.name.endsWith(GZIP_SNAPSHOT_SUFFIX))
                 try {
                     val peerSize = downloadRemoteToFile(boundClient, other.id, tmpPeer).getOrNull() ?: return
                     if (peerSize <= 0L || (other.sizeBytes > 0L && peerSize != other.sizeBytes)) return
-                    if (!ledger.verifySnapshotFileStrictlyCoveredBy(account, tmpPeer, coveredSet)) {
+                    if (!ledger.verifySnapshotFileStrictlyCoveredBy(
+                            account = account,
+                            filePath = tmpPeer,
+                            coveredSet = coveredSet,
+                            useActiveNodesAsReference = !migratingUncompressed,
+                        )
+                    ) {
                         return
                     }
                     obsoleteSnapshots += other.id
