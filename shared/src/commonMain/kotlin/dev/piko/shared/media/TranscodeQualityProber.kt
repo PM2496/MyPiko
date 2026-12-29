@@ -206,20 +206,23 @@ internal class TranscodeQualityProber(
                 val initialOriginal = DownloadQuality(
                     name = null,
                     mediaId = null,
-                    height = cachedContent.height ?: cachedFile.params["height"]?.toIntOrNull() ?: 0,
+                    height = effectiveResolutionHeight(
+                        cachedContent.width ?: cachedFile.params["width"]?.toIntOrNull(),
+                        cachedContent.height ?: cachedFile.params["height"]?.toIntOrNull(),
+                    ),
                     sizeBytes = cachedFile.sizeBytes,
                     durationMs = initialDurationMs,
                 )
                 val initialTranscodes = cachedTranscodes
                     .filter { it.name.isNotBlank() && it.mediaId.isNotBlank() }
-                    .sortedByDescending { it.height }
+                    .sortedByDescending { effectiveResolutionHeight(it.width, it.height) }
                     .map { t ->
                         val exactSize = client.knownStreamSize(cachedFile.hash, t.mediaId)?.takeIf { it > 0L }
                             ?: t.streamSizeBytes?.takeIf { it > 0L }
                         DownloadQuality(
                             name = t.name,
                             mediaId = t.mediaId,
-                            height = t.height,
+                            height = effectiveResolutionHeight(t.width, t.height),
                             sizeBytes = if (t.unreadable) null else (exactSize ?: t.estimatedSizeBytes),
                             durationMs = t.durationSeconds.takeIf { it > 0L }?.times(1000L) ?: initialDurationMs,
                             unreadable = t.unreadable,

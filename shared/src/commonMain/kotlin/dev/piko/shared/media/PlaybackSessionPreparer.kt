@@ -112,9 +112,9 @@ val PlayableMediaInfo.transcodeName: String?
  * 使竖屏视频（如 480×852、404×720）与横屏视频（852×480）按同一标准（480P）匹配上限；
  * 仅有一维或尺寸未知时退回可用维度或 0。
  */
-internal fun MediaVariant.effectiveResolutionHeight(): Int {
-    val w = video?.width?.takeIf { it > 0 } ?: 0
-    val h = video?.height?.takeIf { it > 0 } ?: 0
+internal fun effectiveResolutionHeight(width: Int?, height: Int?): Int {
+    val w = width?.takeIf { it > 0 } ?: 0
+    val h = height?.takeIf { it > 0 } ?: 0
     return when {
         w > 0 && h > 0 -> minOf(w, h)
         h > 0 -> h
@@ -122,6 +122,9 @@ internal fun MediaVariant.effectiveResolutionHeight(): Int {
         else -> 0
     }
 }
+
+internal fun MediaVariant.effectiveResolutionHeight(): Int =
+    effectiveResolutionHeight(video?.width, video?.height)
 
 /**
  * 画面有效高度（短边）不超过 [maxHeight] 的可读转码里最大的一档。没有返回 null，调用方退回原画：
@@ -973,7 +976,7 @@ internal class PlaybackSessionPreparer(
                 streamSize = knownStreamSize,
                 mediaBytesPerSecond = mediaRate,
                 retainForPlayback = retainedBy == null && playbackCacheEnabled(),
-                qualityLabel = if (resolved.isOrigin) "Original" else resolved.video?.height?.let { "${it}P" } ?: resolved.mediaId.orEmpty(),
+                qualityLabel = if (resolved.isOrigin) "Original" else effectiveResolutionHeight(resolved.video?.width, resolved.video?.height).takeIf { it > 0 }?.let { "${it}P" } ?: resolved.mediaId.orEmpty(),
             )
             return PikPakByteSource(lease.entry.handle, lease.entry.cache, lease::close)
         }

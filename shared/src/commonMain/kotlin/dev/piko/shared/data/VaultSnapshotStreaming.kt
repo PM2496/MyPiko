@@ -121,6 +121,8 @@ internal object VaultSnapshotStreaming {
         } else {
             scanner.advance()
         }
+        scanner.skipWhitespace()
+        if (!scanner.isAtEof()) return null
 
         val resolvedClock = logicalClock ?: return null
         val resolvedActor = actorId ?: return null
@@ -228,6 +230,8 @@ internal object VaultSnapshotStreaming {
         } else {
             scanner.advance()
         }
+        scanner.skipWhitespace()
+        if (!scanner.isAtEof()) return null
 
         val resolvedClock = logicalClock ?: return null
         val resolvedActor = actorId ?: return null
@@ -433,6 +437,8 @@ internal object VaultSnapshotStreaming {
 
         fun peekByte(ch: Char): Boolean = pos < bytes.size && bytes[pos].toInt() == ch.code
 
+        fun isAtEof(): Boolean = pos >= bytes.size
+
         fun consumeByte(ch: Char): Boolean {
             if (pos < bytes.size && bytes[pos].toInt() == ch.code) {
                 pos++
@@ -563,6 +569,8 @@ internal object VaultSnapshotStreaming {
         }
 
         fun peekByte(ch: Char): Boolean = peek() == ch.code
+
+        fun isAtEof(): Boolean = peek() == -1
 
         fun consumeByte(ch: Char): Boolean {
             if (peek() == ch.code) {

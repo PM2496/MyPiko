@@ -22,6 +22,7 @@ import io.github.nihildigit.pikpak.ShareStatus
 import io.github.nihildigit.pikpak.ShareUnavailableException
 import io.github.nihildigit.pikpak.ShareUpdateListPage
 import io.github.nihildigit.pikpak.ShareUpdateRecord
+import io.github.nihildigit.pikpak.batchDelete
 import io.ktor.client.HttpClient
 import java.nio.file.Files
 import java.util.Collections
@@ -2566,64 +2567,92 @@ class VaultOpsSyncResilienceAndScaleTest {
                 val snapS2 = server.children(opsDir.id).single { it.name.startsWith(VaultOpsSync.SNAPSHOT_PREFIX) }
                 assertTrue(snapS2.name != snapS1.name)
 
-                // Simulate interrupted cleanup: re-add older snapshot S1 AND a covered non-leaf batch + its "(1)" duplicate!
-                server.addFile(snapS1.name, opsDir.id, content = snapS1Bytes)
+                // Simulate interrupted cleanup: re-add older snapshot S1 (with its ORIGINAL fileId? No, re-adding
+                // gives a new fileId; also verify original S1 before pruning, plus test genuine vs spoofed (1) ops!).
+                val readdedS1 = server.addFile(snapS1.name, opsDir.id, content = snapS1Bytes)
                 val metaA = ledgerA.checkpointMeta(acct)!!
                 val leafSetA = metaA.leafBatchIds.toHashSet()
                 val coveredNonLeafId = metaA.coveredBatchIds.first { it !in leafSetA }
-                val fakeBatch = VaultOpBatch(
-                    schema = 1,
-                    batchId = coveredNonLeafId,
-                    actorId = coveredNonLeafId.substringBefore('-'),
-                    actorSeq = 1L,
-                    logicalClock = 1L,
-                    createdAt = 1L,
-                    parents = listOf("missing-parent-already-covered"),
-                    ops = emptyList(),
-                    digest = AccountVaultLedger.computeBatchDigest(
-                        coveredNonLeafId.substringBefore('-'),
-                        1L,
-                        1L,
-                        listOf("missing-parent-already-covered"),
-                        emptyList(),
-                    ),
-                )
-                val fakeBatchBytes = AccountVaultLedger.encodeBatch(fakeBatch).encodeToByteArray()
-                server.addFile("${VaultOpsSync.FILE_PREFIX}$coveredNonLeafId${VaultOpsSync.FILE_SUFFIX}", opsDir.id, content = fakeBatchBytes)
-                server.addFile("${VaultOpsSync.FILE_PREFIX}$coveredNonLeafId(1)${VaultOpsSync.FILE_SUFFIX}", opsDir.id, content = fakeBatchBytes)
 
-                // Inject a pre-existing zombie materialized=0 row for coveredNonLeafId directly into Device B's SQLite!
+                // Find the genuine batch bytes for coveredNonLeafId by building a real content-consistent batch
+                // or capturing it before compaction: let's test BOTH a genuine (1) copy and a spoofed (1) file!
+                val genuineParent = "p-gen"
+                val genuineOps = listOf(VaultOp.UpsertFolder("f_dup", anchor.id, "DupDir", 1_050L))
+                val genuineActor = "actorDup"
+                val genuineDigest = AccountVaultLedger.computeBatchDigest(genuineActor, 1L, 1_050L, emptyList(), genuineOps)
+                val genuineBatchId = "$genuineActor-1-${genuineDigest.take(12)}"
+                val genuineBatch = VaultOpBatch(
+                    schema = 1,
+                    batchId = genuineBatchId,
+                    actorId = genuineActor,
+                    actorSeq = 1L,
+                    logicalClock = 1_050L,
+                    createdAt = 1_050L,
+                    parents = emptyList(),
+                    ops = genuineOps,
+                    digest = genuineDigest,
+                )
+                val genuineBytes = AccountVaultLedger.encodeBatch(genuineBatch).encodeToByteArray()
+                // Apply genuineBatch + 1 more batch on A and compact to S3 so genuineBatchId is genuinely covered non-leaf!
+                ledgerA.applyRemoteBatchesWithStats(acct, listOf("rf-gen" to genuineBatch)).getOrThrow()
+                ledgerA.applyLocalOps(
+                    acct,
+                    listOf(VaultOp.UpsertFile("e4", "vdir:f1", "d.mp4", 400L, "GCID_D", source = "https://mypikpak.com/s/HEAL1", createdAt = 1_400L)),
+                    nowMs = 1_400L,
+                ).getOrThrow()
+                assertTrue(syncA.syncNow())
+                val snapS3 = server.children(opsDir.id).filter { it.name.startsWith(VaultOpsSync.SNAPSHOT_PREFIX) }
+                    .maxBy { it.name }
+
+                // Re-add covered non-leaf genuine op + genuine "(1)" duplicate + SPOOFED "(2)" duplicate (wrong content for same batchId!)
+                server.addFile("${VaultOpsSync.FILE_PREFIX}$genuineBatchId${VaultOpsSync.FILE_SUFFIX}", opsDir.id, content = genuineBytes)
+                server.addFile("${VaultOpsSync.FILE_PREFIX}$genuineBatchId(1)${VaultOpsSync.FILE_SUFFIX}", opsDir.id, content = genuineBytes)
+                val spoofedDigest = AccountVaultLedger.computeBatchDigest(genuineActor, 1L, 1_050L, listOf(genuineParent), emptyList())
+                val spoofedBatch = VaultOpBatch(
+                    schema = 1,
+                    batchId = genuineBatchId, // reuses known batchId, but content digest doesn't match batchId suffix!
+                    actorId = genuineActor,
+                    actorSeq = 1L,
+                    logicalClock = 1_050L,
+                    createdAt = 1_050L,
+                    parents = listOf(genuineParent),
+                    ops = emptyList(),
+                    digest = spoofedDigest,
+                )
+                server.addFile("${VaultOpsSync.FILE_PREFIX}$genuineBatchId(2)${VaultOpsSync.FILE_SUFFIX}", opsDir.id, content = AccountVaultLedger.encodeBatch(spoofedBatch).encodeToByteArray())
+
+                // Sync Device B so it applies S3 + verifies readdedS1, then prunes readdedS1 + genuine ops (NOT spoofed!)
+                assertTrue(syncB.syncNow())
+                val remainingNames = server.children(opsDir.id).map { it.name }
+                assertTrue(snapS3.name in remainingNames, "Canonical snapshot S3 must remain")
+                assertFalse(readdedS1.name in remainingNames, "Physically verified superseded snapshot S1 must be pruned")
+                assertFalse("${VaultOpsSync.FILE_PREFIX}$genuineBatchId${VaultOpsSync.FILE_SUFFIX}" in remainingNames, "Covered non-leaf op must be pruned")
+                assertFalse("${VaultOpsSync.FILE_PREFIX}$genuineBatchId(1)${VaultOpsSync.FILE_SUFFIX}" in remainingNames, "Genuine (1) covered op must be pruned")
+                assertTrue("${VaultOpsSync.FILE_PREFIX}$genuineBatchId(2)${VaultOpsSync.FILE_SUFFIX}" in remainingNames, "Spoofed (2) op whose content digest disagrees with batchId must NOT be deleted")
+
+                // Standalone zombie self-heal test (P2-06): NO new snapshot and NO new ops on remote!
+                val metaB = ledgerB.checkpointMeta(acct)!!
+                val leafB = metaB.leafBatchIds.first()
                 val dbB = repoB.durableStore!!.databaseFor(acct)!!
+                // Inject BOTH a covered non-leaf zombie AND a covered leaf zombie at materialized=0
                 dbB.execute(
                     """
                     INSERT OR REPLACE INTO vault_batches
                         (batch_id, actor_id, actor_seq, logical_clock, parents_json, ops_json, digest, synced, remote_file_id, sync_state, created_at, materialized)
                     VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, 'SYNCED', 1, 0)
                     """.trimIndent(),
-                    listOf(
-                        coveredNonLeafId,
-                        fakeBatch.actorId,
-                        1L,
-                        1L,
-                        """["missing-parent-already-covered"]""",
-                        "[]",
-                        fakeBatch.digest,
-                        "zombie-remote-id",
-                    ),
+                    listOf(coveredNonLeafId, "actZ", 1L, 1L, """["missing-p"]""", "[]", "0".repeat(40), "zombie-nonleaf"),
                 )
-                assertTrue(ledgerB.hasUnmaterializedBatches(acct), "Precondition: zombie row stuck at materialized=0")
+                dbB.execute("UPDATE vault_batches SET materialized = 0 WHERE batch_id = ?", listOf(leafB))
+                assertTrue(ledgerB.hasUnmaterializedBatches(acct), "Precondition: zombie rows stuck at materialized=0")
 
-                // Sync Device B: must apply S2 (ONLY 1 new snapshot download, ZERO re-download of S1!),
-                // self-heal the zombie row (unmaterialized=0), AND prune S1 + covered ops + (1) duplicate!
-                assertTrue(syncB.syncNow(), "syncNow must succeed after self-healing covered unmaterialized row")
-                assertFalse(ledgerB.hasUnmaterializedBatches(acct), "Zombie covered row must be healed")
-                assertEquals(2, snapDownloadsB.get(), "Must download S2 once and NEVER re-download already-applied S1")
-
-                val remainingNames = server.children(opsDir.id).map { it.name }
-                assertTrue(snapS2.name in remainingNames, "Canonical snapshot S2 must remain")
-                assertFalse(snapS1.name in remainingNames, "Superseded applied snapshot S1 must be pruned without re-download")
-                assertFalse("${VaultOpsSync.FILE_PREFIX}$coveredNonLeafId${VaultOpsSync.FILE_SUFFIX}" in remainingNames, "Covered non-leaf op must be pruned")
-                assertFalse("${VaultOpsSync.FILE_PREFIX}$coveredNonLeafId(1)${VaultOpsSync.FILE_SUFFIX}" in remainingNames, "Duplicate (1) covered op must be pruned")
+                val snapDownloadsBeforeHeal = snapDownloadsB.get()
+                assertTrue(syncB.syncNow(), "syncNow must succeed after standalone self-healing with zero new remote snapshots")
+                assertFalse(ledgerB.hasUnmaterializedBatches(acct), "All covered zombie rows must be healed")
+                assertEquals(snapDownloadsBeforeHeal, snapDownloadsB.get(), "No snapshot should be downloaded during standalone self-heal")
+                // Second sync must be idempotent
+                assertTrue(syncB.syncNow())
+                assertFalse(ledgerB.hasUnmaterializedBatches(acct))
             } finally {
                 repoA.durableStore?.close()
                 repoB.durableStore?.close()
@@ -2631,6 +2660,333 @@ class VaultOpsSyncResilienceAndScaleTest {
         } finally {
             workA.deleteRecursively()
             workB.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun gzipSnapshotsShrinkSizeVerifyIntegrityMigrateLegacyPlaintextAndBootstrapNewDevices() = smoke { scope ->
+        val server = FakePikPakServer()
+        val acct = "gzip-snap@example.com"
+        val anchor = server.addFolder("PackRoot")
+        val workA = Files.createTempDirectory("piko-gz-a").toFile()
+        val workB = Files.createTempDirectory("piko-gz-b").toFile()
+        val workC = Files.createTempDirectory("piko-gz-c").toFile()
+        val tempExportDir = Files.createTempDirectory("piko-gz-export").toFile()
+        try {
+            val http = server.httpClient()
+            val providerA = server.provider(makeClient(http, acct))
+            val providerB = server.provider(makeClient(http, acct))
+            val providerC = server.provider(makeClient(http, acct))
+
+            val snapDownloadsA = AtomicInteger(0)
+            val repoA = object : PikoDriveRepository(providerA, MemoryPreferences(), durableDatabaseFactory = DesktopPikoTreeDatabaseFactory(workA)) {
+                override suspend fun uploadBytes(parentId: String, name: String, bytes: ByteArray): Result<String> = runCatching {
+                    server.addFile(name, parentId, content = bytes).id
+                }
+
+                override suspend fun uploadFile(parentId: String, name: String, sourcePath: kotlinx.io.files.Path, size: Long): Result<String> = runCatching {
+                    val bytes = SystemFileSystem.source(sourcePath).buffered().use { it.readByteArray() }
+                    assertEquals(size, bytes.size.toLong(), "Uploaded GZIP/plain snapshot size must match on-disk bytes")
+                    server.addFile(name, parentId, content = bytes).id
+                }
+
+                override suspend fun downloadToFile(fileId: String, destPath: kotlinx.io.files.Path): Result<Long> {
+                    snapDownloadsA.incrementAndGet()
+                    return super.downloadToFile(fileId, destPath)
+                }
+            }
+            val snapDownloadsB = AtomicInteger(0)
+            val repoB = object : PikoDriveRepository(providerB, MemoryPreferences(), durableDatabaseFactory = DesktopPikoTreeDatabaseFactory(workB)) {
+                override suspend fun downloadToFile(fileId: String, destPath: kotlinx.io.files.Path): Result<Long> {
+                    snapDownloadsB.incrementAndGet()
+                    return super.downloadToFile(fileId, destPath)
+                }
+            }
+            val snapDownloadsC = AtomicInteger(0)
+            val repoC = object : PikoDriveRepository(providerC, MemoryPreferences(), durableDatabaseFactory = DesktopPikoTreeDatabaseFactory(workC)) {
+                override suspend fun downloadToFile(fileId: String, destPath: kotlinx.io.files.Path): Result<Long> {
+                    snapDownloadsC.incrementAndGet()
+                    return super.downloadToFile(fileId, destPath)
+                }
+            }
+            val ledgerA = repoA.vaultLedger!!
+            val ledgerB = repoB.vaultLedger!!
+            val ledgerC = repoC.vaultLedger!!
+            try {
+                // Seed 300 nodes on Device A across 2 batches
+                val ops1 = ArrayList<VaultOp>(151)
+                ops1 += VaultOp.UpsertFolder("gz_dir", anchor.id, "BigFolder", 1_000L)
+                for (i in 1..150) {
+                    ops1 += VaultOp.UpsertFile("gz_f1_$i", "vdir:gz_dir", "video_series_episode_$i.mp4", 10_000L + i, "GCIDGZ1_$i", source = "https://mypikpak.com/s/VOGZIP01", createdAt = 1_000L + i)
+                }
+                val ops2 = ArrayList<VaultOp>(150)
+                for (i in 151..300) {
+                    ops2 += VaultOp.UpsertFile("gz_f2_$i", "vdir:gz_dir", "video_series_episode_$i.mp4", 10_000L + i, "GCIDGZ2_$i", source = "https://mypikpak.com/s/VOGZIP01", createdAt = 1_000L + i)
+                }
+                ledgerA.applyLocalOps(acct, ops1, nowMs = 2_000L).getOrThrow()
+                ledgerA.applyLocalOps(acct, ops2, nowMs = 3_000L).getOrThrow()
+
+                // 1. Legacy Device A creates an uncompressed .json snapshot
+                val legacySyncA = VaultOpsSync(
+                    providerA,
+                    repoA,
+                    scope,
+                    MutableStateFlow(true),
+                    pushDelayMs = 50_000L,
+                    compactionThreshold = 2,
+                    useGzipSnapshots = false,
+                    autoMigrateUncompressedSnapshot = false,
+                )
+                assertTrue(legacySyncA.syncNow())
+                val pikoDir = server.children("").first { it.name == ".piko" }
+                val opsDir = server.children(pikoDir.id).first { it.name == VaultOpsSync.SUBFOLDER_NAME }
+                val legacySnap = server.children(opsDir.id).single { it.name.startsWith(VaultOpsSync.SNAPSHOT_PREFIX) }
+                assertTrue(legacySnap.name.endsWith(VaultOpsSync.FILE_SUFFIX) && !legacySnap.name.endsWith(VaultOpsSync.GZIP_SNAPSHOT_SUFFIX))
+                val plainSize = repoA.readBytes(legacySnap.id).getOrThrow().size.toLong()
+
+                // Compare direct plain vs gzip export digest parity & compression ratio
+                val plainPath = kotlinx.io.files.Path(tempExportDir.resolve("cmp.json").absolutePath)
+                val gzPath = kotlinx.io.files.Path(tempExportDir.resolve("cmp.json.gz").absolutePath)
+                val (plainMeta, plainBytes) = ledgerA.exportCheckpointSnapshotToFile(acct, plainPath, minSyncedBatches = 0, compressGzip = false)!!
+                val (gzMeta, gzBytes) = ledgerA.exportCheckpointSnapshotToFile(acct, gzPath, minSyncedBatches = 0, compressGzip = true)!!
+                assertEquals(plainMeta.digest, gzMeta.digest, "GZIP and plain snapshots must share identical canonical digest")
+                assertTrue(isGzipFile(gzPath), "GZIP snapshot must have RFC 1952 magic header")
+                assertFalse(isGzipFile(plainPath), "Plain snapshot must not have GZIP header")
+                assertTrue(gzBytes * 4L < plainBytes, "GZIP snapshot ($gzBytes B) must be >4x smaller than plain JSON ($plainBytes B)")
+
+                // Corrupt/truncated GZIP and trailing-garbage plain JSON must both be rejected
+                val truncPath = kotlinx.io.files.Path(tempExportDir.resolve("trunc.json.gz").absolutePath)
+                val gzRaw = SystemFileSystem.source(gzPath).buffered().use { it.readByteArray() }
+                SystemFileSystem.sink(truncPath).buffered().use { it.write(gzRaw, 0, gzRaw.size - 12) }
+                assertTrue(ledgerC.applyCheckpointSnapshotFile(acct, truncPath).isFailure, "Truncated GZIP must fail CRC/EOF verification")
+
+                val garbagePath = kotlinx.io.files.Path(tempExportDir.resolve("garbage.json").absolutePath)
+                val plainRaw = SystemFileSystem.source(plainPath).buffered().use { it.readByteArray() }
+                SystemFileSystem.sink(garbagePath).buffered().use {
+                    it.write(plainRaw)
+                    it.write("TRAILING_GARBAGE".encodeToByteArray())
+                }
+                assertTrue(ledgerC.applyCheckpointSnapshotFile(acct, garbagePath).isFailure, "Trailing garbage after JSON must be rejected")
+
+                // 2. Device B syncs the legacy .json snapshot (1 download)
+                val syncB = VaultOpsSync(providerB, repoB, scope, MutableStateFlow(true), pushDelayMs = 50_000L, compactionThreshold = 512, autoMigrateUncompressedSnapshot = false)
+                assertTrue(syncB.syncNow())
+                assertEquals(1, snapDownloadsB.get())
+                assertEquals(301, ledgerB.projection.value.activeNodeCount)
+
+                // 3. Upgraded Device A auto-migrates legacy .json -> .json.gz (0 new batches, 0 re-downloads of legacy .json!)
+                val upgradedSyncA = VaultOpsSync(
+                    providerA,
+                    repoA,
+                    scope,
+                    MutableStateFlow(true),
+                    pushDelayMs = 50_000L,
+                    compactionThreshold = 512,
+                    useGzipSnapshots = true,
+                    autoMigrateUncompressedSnapshot = true,
+                )
+                assertTrue(upgradedSyncA.syncNow())
+                assertEquals(0, snapDownloadsA.get(), "Migrating device must NOT re-download already-applied legacy .json")
+                val snapsAfterMigrate = server.children(opsDir.id).filter { it.name.startsWith(VaultOpsSync.SNAPSHOT_PREFIX) }
+                assertEquals(1, snapsAfterMigrate.size, "Legacy .json must be replaced by single .json.gz")
+                val gzSnap = snapsAfterMigrate.single()
+                assertTrue(gzSnap.name.endsWith(VaultOpsSync.GZIP_SNAPSHOT_SUFFIX))
+                val gzRemoteSize = repoA.readBytes(gzSnap.id).getOrThrow().size.toLong()
+                assertTrue(gzRemoteSize * 4L < plainSize, "Remote .json.gz (${gzRemoteSize}B) must be >4x smaller than legacy .json (${plainSize}B)")
+
+                // 4. Device B syncs again: must recognize same (clock, actor, digest) and skip re-downloading .json.gz!
+                assertTrue(syncB.syncNow())
+                assertEquals(1, snapDownloadsB.get(), "Already-synced peer must skip migrated .json.gz with zero downloads")
+
+                // 5. Brand-new Device C bootstraps directly from the compressed .json.gz!
+                val syncC = VaultOpsSync(providerC, repoC, scope, MutableStateFlow(true), pushDelayMs = 50_000L, compactionThreshold = 512)
+                assertTrue(syncC.syncNow())
+                assertEquals(1, snapDownloadsC.get())
+                assertEquals(301, ledgerC.projection.value.activeNodeCount)
+                assertEquals(ledgerA.subtreeUsageOf(anchor.id), ledgerC.subtreeUsageOf(anchor.id))
+            } finally {
+                repoA.durableStore?.close()
+                repoB.durableStore?.close()
+                repoC.durableStore?.close()
+            }
+        } finally {
+            workA.deleteRecursively()
+            workB.deleteRecursively()
+            workC.deleteRecursively()
+            tempExportDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun auditRound3GuardsPreventCrossDeletionCorruptMigrationAndReplacedFileTrust() = smoke { scope ->
+        val server = FakePikPakServer()
+        val acct = "audit-r3@example.com"
+        val anchor = server.addFolder("PackRoot")
+        val workA = Files.createTempDirectory("piko-r3-a").toFile()
+        val workB = Files.createTempDirectory("piko-r3-b").toFile()
+        val tmpDir = Files.createTempDirectory("piko-r3-tmp").toFile()
+        try {
+            val http = server.httpClient()
+            val providerA = server.provider(makeClient(http, acct))
+            val providerB = server.provider(makeClient(http, acct))
+            val repoA = object : PikoDriveRepository(providerA, MemoryPreferences(), durableDatabaseFactory = DesktopPikoTreeDatabaseFactory(workA)) {
+                override suspend fun uploadBytes(parentId: String, name: String, bytes: ByteArray): Result<String> = runCatching {
+                    server.addFile(name, parentId, content = bytes).id
+                }
+
+                override suspend fun uploadFile(parentId: String, name: String, sourcePath: kotlinx.io.files.Path, size: Long): Result<String> = runCatching {
+                    val bytes = SystemFileSystem.source(sourcePath).buffered().use { it.readByteArray() }
+                    server.addFile(name, parentId, content = bytes).id
+                }
+            }
+            val repoB = object : PikoDriveRepository(providerB, MemoryPreferences(), durableDatabaseFactory = DesktopPikoTreeDatabaseFactory(workB)) {
+                override suspend fun uploadBytes(parentId: String, name: String, bytes: ByteArray): Result<String> = runCatching {
+                    server.addFile(name, parentId, content = bytes).id
+                }
+
+                override suspend fun uploadFile(parentId: String, name: String, sourcePath: kotlinx.io.files.Path, size: Long): Result<String> = runCatching {
+                    val bytes = SystemFileSystem.source(sourcePath).buffered().use { it.readByteArray() }
+                    server.addFile(name, parentId, content = bytes).id
+                }
+            }
+            val ledgerA = repoA.vaultLedger!!
+            val ledgerB = repoB.vaultLedger!!
+            try {
+                // Seed 2 batches on A and replicate to B before any compaction
+                ledgerA.applyLocalOps(acct, listOf(VaultOp.UpsertFolder("fR3", anchor.id, "R3Dir", 1_000L)), nowMs = 1_000L).getOrThrow()
+                ledgerA.applyLocalOps(acct, listOf(VaultOp.UpsertFile("eR3", "vdir:fR3", "r3.mp4", 123L, "GCIDR3", source = "https://mypikpak.com/s/VOR3", createdAt = 1_100L)), nowMs = 1_100L).getOrThrow()
+
+                val syncNoCompactA = VaultOpsSync(providerA, repoA, scope, MutableStateFlow(true), pushDelayMs = 50_000L, compactionThreshold = 100, autoMigrateUncompressedSnapshot = false)
+                val syncNoCompactB = VaultOpsSync(providerB, repoB, scope, MutableStateFlow(true), pushDelayMs = 50_000L, compactionThreshold = 100, autoMigrateUncompressedSnapshot = false)
+                assertTrue(syncNoCompactA.syncNow())
+                assertTrue(syncNoCompactB.syncNow())
+
+                val pikoDir = server.children("").first { it.name == ".piko" }
+                val opsDir = server.children(pikoDir.id).first { it.name == VaultOpsSync.SUBFOLDER_NAME }
+
+                // --- P0-01: Two peers independently compact identical covered batch sets -> SA and SB both uploaded ---
+                val pathA = kotlinx.io.files.Path(tmpDir.resolve("sa.json.gz").absolutePath)
+                val pathB = kotlinx.io.files.Path(tmpDir.resolve("sb.json.gz").absolutePath)
+                val (metaA, sizeA) = ledgerA.exportCheckpointSnapshotToFile(acct, pathA, minSyncedBatches = 2, compressGzip = true)!!
+                val (metaB, sizeB) = ledgerB.exportCheckpointSnapshotToFile(acct, pathB, minSyncedBatches = 2, compressGzip = true)!!
+                assertTrue(metaA.actorId != metaB.actorId, "Two devices must have distinct actorIds")
+                val nameA = "${VaultOpsSync.SNAPSHOT_PREFIX}${metaA.logicalClock.toString().padStart(16, '0')}-${metaA.actorId}-${metaA.digest.take(12)}${VaultOpsSync.GZIP_SNAPSHOT_SUFFIX}"
+                val nameB = "${VaultOpsSync.SNAPSHOT_PREFIX}${metaB.logicalClock.toString().padStart(16, '0')}-${metaB.actorId}-${metaB.digest.take(12)}${VaultOpsSync.GZIP_SNAPSHOT_SUFFIX}"
+                val nodeA = server.addFile(nameA, opsDir.id, content = SystemFileSystem.source(pathA).buffered().use { it.readByteArray() })
+                val nodeB = server.addFile(nameB, opsDir.id, content = SystemFileSystem.source(pathB).buffered().use { it.readByteArray() })
+                assertTrue(ledgerA.retireCoveredSyncedBatchesFromCurrentNodes(acct, metaA, remoteFileName = nameA, remoteFileId = nodeA.id, remoteSizeBytes = sizeA))
+                assertTrue(ledgerB.retireCoveredSyncedBatchesFromCurrentNodes(acct, metaB, remoteFileName = nameB, remoteFileId = nodeB.id, remoteSizeBytes = sizeB))
+
+                // Both devices sync: global canonical winner MUST survive (ZERO cross-deletion!)
+                assertTrue(syncNoCompactA.syncNow())
+                assertTrue(syncNoCompactB.syncNow())
+                val survivingSnaps = server.children(opsDir.id).filter { it.name.startsWith(VaultOpsSync.SNAPSHOT_PREFIX) }
+                assertEquals(1, survivingSnaps.size, "Exactly ONE global canonical snapshot must survive (no cross-deletion!)")
+                val winnerName = maxOf(nameA, nameB)
+                assertEquals(winnerName, survivingSnaps.single().name, "Global lexicographical winner must survive")
+
+                // --- P2-01: Compaction threshold counts ONLY uncovered materialized batches ---
+                // After retirement, 1 covered leaf batch remains in vault_batches; adding 1 uncovered batch must NOT hit threshold=2!
+                val winnerLedger = if (winnerName == nameA) ledgerA else ledgerB
+                val winnerSync2 = if (winnerName == nameA) {
+                    VaultOpsSync(providerA, repoA, scope, MutableStateFlow(true), pushDelayMs = 50_000L, compactionThreshold = 2, autoMigrateUncompressedSnapshot = false)
+                } else {
+                    VaultOpsSync(providerB, repoB, scope, MutableStateFlow(true), pushDelayMs = 50_000L, compactionThreshold = 2, autoMigrateUncompressedSnapshot = false)
+                }
+                winnerLedger.applyLocalOps(acct, listOf(VaultOp.UpsertFile("eR3_2", "vdir:fR3", "r3_2.mp4", 200L, "GCIDR3_2", source = "https://mypikpak.com/s/VOR3", createdAt = 1_200L)), nowMs = 1_200L).getOrThrow()
+                assertTrue(winnerSync2.syncNow())
+                assertEquals(
+                    listOf(winnerName),
+                    server.children(opsDir.id).filter { it.name.startsWith(VaultOpsSync.SNAPSHOT_PREFIX) }.map { it.name },
+                    "1 covered leaf + 1 uncovered batch must NOT trigger threshold=2 compaction",
+                )
+
+                // --- P0-02: Corrupted/unverified .json.gz sharing legacy .json's metadata must NEVER delete valid .json ---
+                val winnerMeta = winnerLedger.checkpointMeta(acct)!!
+                val plainPath = kotlinx.io.files.Path(tmpDir.resolve("plain.json").absolutePath)
+                val (plainMeta, plainSize) = winnerLedger.exportCheckpointSnapshotToFile(acct, plainPath, minSyncedBatches = 0, compressGzip = false)!!
+                val plainName = "${VaultOpsSync.SNAPSHOT_PREFIX}${plainMeta.logicalClock.toString().padStart(16, '0')}-${plainMeta.actorId}-${plainMeta.digest.take(12)}${VaultOpsSync.FILE_SUFFIX}"
+                val bogusGzName = "${VaultOpsSync.SNAPSHOT_PREFIX}${plainMeta.logicalClock.toString().padStart(16, '0')}-${plainMeta.actorId}-${plainMeta.digest.take(12)}${VaultOpsSync.GZIP_SNAPSHOT_SUFFIX}"
+                // Clear remote snapshots and put valid plain.json + corrupted non-zero bogus.json.gz
+                val oldSnapIds = server.children(opsDir.id).filter { it.name.startsWith(VaultOpsSync.SNAPSHOT_PREFIX) }.map { it.id }
+                if (oldSnapIds.isNotEmpty()) providerA.currentClient.value!!.batchDelete(oldSnapIds)
+                val validPlainNode = server.addFile(plainName, opsDir.id, content = SystemFileSystem.source(plainPath).buffered().use { it.readByteArray() })
+                server.addFile(bogusGzName, opsDir.id, content = byteArrayOf(0x1F, 0x8B.toByte(), 0x08, 0x00, 0x01, 0x02, 0x03))
+                assertTrue(winnerLedger.retireCoveredSyncedBatchesFromCurrentNodes(acct, plainMeta, remoteFileName = plainName, remoteFileId = validPlainNode.id, remoteSizeBytes = plainSize))
+
+                val winnerNoCompact = if (winnerName == nameA) syncNoCompactA else syncNoCompactB
+                // Run multiple sync cycles: bogusGzName is NOT physically verified -> validPlainNode MUST survive!
+                winnerNoCompact.syncNow()
+                winnerNoCompact.syncNow()
+                val afterBogusGz = server.children(opsDir.id).map { it.name }
+                assertTrue(plainName in afterBogusGz, "Valid legacy .json MUST NOT be deleted when .json.gz is unverified/corrupted!")
+
+                // --- P1-01: Replacing a previously verified remote snapshot with a new fileId under same name must trigger re-verification ---
+                val bogusIds = server.children(opsDir.id).filter { it.name == bogusGzName }.map { it.id }
+                if (bogusIds.isNotEmpty()) providerA.currentClient.value!!.batchDelete(bogusIds)
+                val extraNode = VaultCheckpointNode(
+                    nodeId = "extra_divergent_node",
+                    isFolder = false,
+                    parentFolderId = "vdir:fR3",
+                    name = "divergent.mp4",
+                    size = 999L,
+                    gcid = "GCID_DIV",
+                    source = "https://mypikpak.com/s/VODIV",
+                    meta = null,
+                    restoredFileId = null,
+                    createdAt = 5_000L,
+                    updatedAt = 5_000L,
+                    updatedClock = 5_000L,
+                    updatedActor = "divActor",
+                )
+                val divBatchId = "divActor-1-aaaaaaaaaaaa"
+                val divNodes = listOf(extraNode)
+                val divDigest = AccountVaultLedger.computeSnapshotDigest(
+                    logicalClock = 5_000L,
+                    actorId = "divActor",
+                    coveredBatchIds = listOf(divBatchId),
+                    leafBatchIds = listOf(divBatchId),
+                    nodes = divNodes,
+                )
+                val divSnap = VaultCheckpointSnapshot(
+                    schema = 1,
+                    logicalClock = 5_000L,
+                    actorId = "divActor",
+                    createdAt = 5_000L,
+                    coveredBatchIds = listOf(divBatchId),
+                    leafBatchIds = listOf(divBatchId),
+                    nodes = divNodes,
+                    digest = divDigest,
+                )
+                // Replace validPlainNode (old fileId) with a brand-new fileId keeping the SAME filename `plainName`!
+                providerA.currentClient.value!!.batchDelete(listOf(validPlainNode.id))
+                server.addFile(plainName, opsDir.id, content = AccountVaultLedger.encodeSnapshot(divSnap).encodeToByteArray())
+                // Other peer (which already has verified_remote_snapshots_v1 entries) must detect changed fileId & merge divSnap!
+                val otherLedger = if (winnerName == nameA) ledgerB else ledgerA
+                val otherSync = if (winnerName == nameA) syncNoCompactB else syncNoCompactA
+                assertTrue(otherSync.syncNow())
+                assertTrue(
+                    otherLedger.activeNodesSnapshot().containsKey("extra_divergent_node"),
+                    "Replaced remote snapshot with new fileId under same filename MUST be re-verified and merged",
+                )
+
+                // --- P1-03: Pure format migration MUST abort if vault_nodes diverges from stored checkpoint digest ---
+                val winnerDb = (if (winnerName == nameA) repoA else repoB).durableStore!!.databaseFor(acct)!!
+                // Ensure zero uncovered batches first
+                assertTrue(winnerLedger.retireCoveredSyncedBatchesFromCurrentNodes(acct, plainMeta, remoteFileName = plainName, remoteFileId = "tmp-id", remoteSizeBytes = plainSize))
+                // Tamper with vault_nodes directly to simulate historical projection drift
+                winnerDb.execute("UPDATE vault_nodes SET name = 'TAMPERED' WHERE node_id = 'eR3'")
+                val driftPath = kotlinx.io.files.Path(tmpDir.resolve("drift.json.gz").absolutePath)
+                val driftExport = winnerLedger.exportCheckpointSnapshotToFile(acct, driftPath, minSyncedBatches = 0, compressGzip = true)
+                assertEquals(null, driftExport, "Pure format migration MUST abort when vault_nodes diverges from checkpoint digest")
+            } finally {
+                repoA.durableStore?.close()
+                repoB.durableStore?.close()
+            }
+        } finally {
+            workA.deleteRecursively()
+            workB.deleteRecursively()
+            tmpDir.deleteRecursively()
         }
     }
 }

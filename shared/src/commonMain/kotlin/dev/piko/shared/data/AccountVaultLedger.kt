@@ -43,8 +43,10 @@ private const val LEDGER_TAG = "AccountVaultLedger"
 private const val REAL_PARENT_PREFIX = "real:"
 private const val META_KEY_STATS_VERSION = "stats_schema_version"
 private const val META_KEY_APPLIED_SNAPSHOTS = "applied_snapshot_files"
+private const val META_KEY_VERIFIED_REMOTE_SNAPSHOTS = "verified_remote_snapshots_v1"
 private const val CURRENT_STATS_VERSION = "1"
-private const val MAX_TRACKED_APPLIED_SNAPSHOTS = 64
+private const val MAX_TRACKED_APPLIED_SNAPSHOTS = 128
+private const val MAX_TRACKED_VERIFIED_SNAPSHOTS = 128
 
 enum class VaultBatchSyncState(val wireName: String) {
     PENDING("PENDING"),
@@ -191,6 +193,15 @@ data class VaultCheckpointMeta(
     val coveredBatchIds: List<String>,
     val leafBatchIds: List<String>,
     val digest: String,
+)
+
+@Serializable
+data class VerifiedRemoteSnapshot(
+    val fileId: String,
+    val fileName: String,
+    val sizeBytes: Long,
+    val contentHash: String = "",
+    val logicalDigest: String,
 )
 
 data class VaultBatchApplyStats(
@@ -2388,27 +2399,80 @@ class AccountVaultLedger(
         logicalClock: Long,
         actorId: String,
         digestPrefix: String,
+        remoteFileId: String = "",
+        remoteSizeBytes: Long = 0L,
+        remoteContentHash: String = "",
     ): Boolean = withPikoLock(lock) {
         val db = store.databaseFor(account) ?: return@withPikoLock false
-        if (remoteFileName in loadAppliedSnapshotFilesInDb(db)) return@withPikoLock true
-        val meta = loadCheckpointMetaInDb(db) ?: return@withPikoLock false
-        meta.logicalClock == logicalClock &&
+        val verifiedList = loadVerifiedRemoteSnapshotsInDb(db)
+        if (remoteFileId.isNotBlank() && matchesVerifiedSnapshot(verifiedList, remoteFileId, remoteFileName, remoteSizeBytes, remoteContentHash, expectedLogicalDigest = null)) {
+            return@withPikoLock true
+        }
+        val meta = loadCheckpointMetaInDb(db)
+        if (meta != null &&
+            meta.logicalClock == logicalClock &&
             meta.actorId == actorId &&
             meta.digest.startsWith(digestPrefix, ignoreCase = true)
+        ) {
+            // Logical read-skip only: never authorizes deleting another snapshot (physical verification is checked separately).
+            return@withPikoLock true
+        }
+        if (verifiedList.isEmpty() && remoteFileName in loadAppliedSnapshotFilesInDb(db)) {
+            return@withPikoLock true
+        }
+        false
     }
 
     /**
-     * Returns true when [remoteFileName] was previously verified & applied (or proven strictly
-     * covered) into the monotonically growing local checkpoint, so its covered batch set is
-     * guaranteed to be a subset of the current checkpoint without re-downloading the file.
+     * Returns true ONLY when the exact remote snapshot object identified by
+     * `(fileId, fileName, sizeBytes, contentHash)` has been physically verified (either downloaded
+     * and full-digest validated or uploaded and confirmed with matching size/hash), and optionally
+     * matches [expectedLogicalDigest].
+     */
+    fun isRemoteSnapshotPhysicallyVerified(
+        account: String,
+        fileId: String,
+        fileName: String,
+        sizeBytes: Long,
+        contentHash: String = "",
+        expectedLogicalDigest: String? = null,
+    ): Boolean = withPikoLock(lock) {
+        val db = store.databaseFor(account) ?: return@withPikoLock false
+        if (fileId.isBlank() || sizeBytes <= 0L) return@withPikoLock false
+        matchesVerifiedSnapshot(
+            verifiedList = loadVerifiedRemoteSnapshotsInDb(db),
+            fileId = fileId,
+            fileName = fileName,
+            sizeBytes = sizeBytes,
+            contentHash = contentHash,
+            expectedLogicalDigest = expectedLogicalDigest,
+        )
+    }
+
+    /**
+     * Returns true ONLY when the exact remote snapshot object `(fileId, fileName, sizeBytes, contentHash)`
+     * was previously physically verified & merged into the monotonically growing local checkpoint,
+     * proving its covered batch set is a subset of the current checkpoint without re-downloading.
+     * Never authorizes deletion by filename alone.
      */
     fun isSnapshotProvenCoveredByCurrentCheckpoint(
         account: String,
-        remoteFileName: String,
+        fileId: String,
+        fileName: String,
+        sizeBytes: Long,
+        contentHash: String = "",
     ): Boolean = withPikoLock(lock) {
         val db = store.databaseFor(account) ?: return@withPikoLock false
         loadCheckpointMetaInDb(db) ?: return@withPikoLock false
-        remoteFileName in loadAppliedSnapshotFilesInDb(db)
+        if (fileId.isBlank() || sizeBytes <= 0L) return@withPikoLock false
+        matchesVerifiedSnapshot(
+            verifiedList = loadVerifiedRemoteSnapshotsInDb(db),
+            fileId = fileId,
+            fileName = fileName,
+            sizeBytes = sizeBytes,
+            contentHash = contentHash,
+            expectedLogicalDigest = null,
+        )
     }
 
     fun diagnosticsSnapshot(account: String): VaultLedgerDiagnostics? = withPikoLock(lock) {
@@ -2464,7 +2528,10 @@ class AccountVaultLedger(
             if (countUnmaterializedBatches(db) > 0) return@withPikoLock null
             if (queryCount(db, "SELECT COUNT(*) FROM vault_batches WHERE synced = 0") > 0) return@withPikoLock null
             val materializedMeta = readBatchMetaWhere(db, "WHERE materialized = 1", emptyList())
-            if (materializedMeta.size < minSyncedBatches) return@withPikoLock null
+            val existingCheckpoint = loadCheckpointMetaInDb(db)
+            val existingCovered = existingCheckpoint?.coveredBatchIds?.toHashSet().orEmpty()
+            val uncoveredCount = materializedMeta.count { it.batchId !in existingCovered }
+            if (uncoveredCount < minSyncedBatches) return@withPikoLock null
             val totalNodeCount = queryCount(db, "SELECT COUNT(*) FROM vault_nodes")
             if (totalNodeCount > maxNodes) {
                 PikoLog.i(
@@ -2474,7 +2541,6 @@ class AccountVaultLedger(
                 return@withPikoLock null
             }
 
-            val existingCheckpoint = loadCheckpointMetaInDb(db)
             val covered = LinkedHashSet<String>().apply {
                 existingCheckpoint?.coveredBatchIds?.let(::addAll)
                 materializedMeta.forEach { add(it.batchId) }
@@ -2513,7 +2579,10 @@ class AccountVaultLedger(
     /**
      * Streams a wire-compatible checkpoint snapshot directly from SQLite `vault_nodes` to [destPath]
      * on disk without materializing a [List] of nodes or full JSON [String]/[ByteArray] in heap.
-     * Safe for multi-million-node ledgers on both 512 MiB mobile and desktop heaps.
+     * When [compressGzip] is true, streams directly through RFC 1952 GZIP (~6–8x smaller on disk
+     * and wire) while keeping the exact same canonical uncompressed [PikPakHash] digest.
+     *
+     * Returns `(meta, onDiskByteCount)`.
      */
     suspend fun exportCheckpointSnapshotToFile(
         account: String,
@@ -2521,13 +2590,18 @@ class AccountVaultLedger(
         minSyncedBatches: Int = 64,
         nowMs: Long = Clock.System.now().toEpochMilliseconds(),
         maxNodes: Int = Int.MAX_VALUE,
+        compressGzip: Boolean = true,
     ): Pair<VaultCheckpointMeta, Long>? = withContext(Dispatchers.Default) {
         withPikoLock(lock) {
             val db = store.databaseFor(account) ?: return@withPikoLock null
             if (countUnmaterializedBatches(db) > 0) return@withPikoLock null
             if (queryCount(db, "SELECT COUNT(*) FROM vault_batches WHERE synced = 0") > 0) return@withPikoLock null
             val materializedMeta = readBatchMetaWhere(db, "WHERE materialized = 1", emptyList())
-            if (materializedMeta.size < minSyncedBatches) return@withPikoLock null
+            val existingCheckpoint = loadCheckpointMetaInDb(db)
+            if (materializedMeta.isEmpty() && existingCheckpoint == null) return@withPikoLock null
+            val existingCovered = existingCheckpoint?.coveredBatchIds?.toHashSet().orEmpty()
+            val uncoveredCount = materializedMeta.count { it.batchId !in existingCovered }
+            if (uncoveredCount < minSyncedBatches) return@withPikoLock null
             val totalNodeCount = queryCount(db, "SELECT COUNT(*) FROM vault_nodes")
             if (totalNodeCount > maxNodes) {
                 PikoLog.i(
@@ -2537,42 +2611,90 @@ class AccountVaultLedger(
                 return@withPikoLock null
             }
 
-            val existingCheckpoint = loadCheckpointMetaInDb(db)
-            val covered = LinkedHashSet<String>().apply {
-                existingCheckpoint?.coveredBatchIds?.let(::addAll)
-                materializedMeta.forEach { add(it.batchId) }
-            }.toList()
-            val leaves = currentLeafBatchIdsInTx(db)
-            val maxClock = maxOf(
-                existingCheckpoint?.logicalClock ?: 0L,
-                materializedMeta.maxOfOrNull { it.logicalClock } ?: 0L,
-            )
-            val actorId = store.actorIdFor(account).orEmpty().ifBlank { "checkpoint" }
-            val digest = computeCheckpointDigestFromTableInTx(
-                db = db,
-                tableName = "vault_nodes",
-                logicalClock = maxClock,
-                actorId = actorId,
-                coveredBatchIds = covered,
-                leafBatchIds = leaves,
-            )
-            val meta = VaultCheckpointMeta(
-                schema = 1,
-                logicalClock = maxClock,
-                actorId = actorId,
-                createdAt = nowMs,
-                coveredBatchIds = covered,
-                leafBatchIds = leaves,
-                digest = digest,
-            )
-            val bytesWritten = SystemFileSystem.sink(destPath).buffered().use { sink ->
+            val hasUncoveredBatches = existingCheckpoint == null || uncoveredCount > 0
+            val sourceTable: String
+            val meta: VaultCheckpointMeta
+            if (!hasUncoveredBatches) {
+                // Pure format migration (e.g. .json -> .json.gz) with zero new uncovered batches:
+                // export directly from `vault_checkpoint_nodes` with exact original metadata and
+                // assert both checkpoint and active tables match `existingCheckpoint.digest`.
+                val checkpointDigest = computeCheckpointDigestFromTableInTx(
+                    db = db,
+                    tableName = "vault_checkpoint_nodes",
+                    logicalClock = existingCheckpoint.logicalClock,
+                    actorId = existingCheckpoint.actorId,
+                    coveredBatchIds = existingCheckpoint.coveredBatchIds,
+                    leafBatchIds = existingCheckpoint.leafBatchIds,
+                )
+                val activeDigest = computeCheckpointDigestFromTableInTx(
+                    db = db,
+                    tableName = "vault_nodes",
+                    logicalClock = existingCheckpoint.logicalClock,
+                    actorId = existingCheckpoint.actorId,
+                    coveredBatchIds = existingCheckpoint.coveredBatchIds,
+                    leafBatchIds = existingCheckpoint.leafBatchIds,
+                )
+                if (!checkpointDigest.equals(existingCheckpoint.digest, ignoreCase = true) ||
+                    !activeDigest.equals(existingCheckpoint.digest, ignoreCase = true)
+                ) {
+                    PikoLog.w(
+                        LEDGER_TAG,
+                        "Aborting pure snapshot format migration: ledger projection digest diverges from stored checkpoint digest",
+                    )
+                    return@withPikoLock null
+                }
+                sourceTable = "vault_checkpoint_nodes"
+                meta = existingCheckpoint
+            } else {
+                val covered = LinkedHashSet<String>().apply {
+                    existingCheckpoint?.coveredBatchIds?.let(::addAll)
+                    materializedMeta.forEach { add(it.batchId) }
+                }.toList()
+                val leaves = currentLeafBatchIdsInTx(db)
+                val rawMaxClock = maxOf(
+                    existingCheckpoint?.logicalClock ?: 0L,
+                    materializedMeta.maxOfOrNull { it.logicalClock } ?: 0L,
+                )
+                val maxClock = if (existingCheckpoint != null) {
+                    maxOf(rawMaxClock, existingCheckpoint.logicalClock + 1L)
+                } else {
+                    rawMaxClock
+                }
+                val actorId = store.actorIdFor(account).orEmpty().ifBlank { "checkpoint" }
+                val digest = computeCheckpointDigestFromTableInTx(
+                    db = db,
+                    tableName = "vault_nodes",
+                    logicalClock = maxClock,
+                    actorId = actorId,
+                    coveredBatchIds = covered,
+                    leafBatchIds = leaves,
+                )
+                sourceTable = "vault_nodes"
+                meta = VaultCheckpointMeta(
+                    schema = 1,
+                    logicalClock = maxClock,
+                    actorId = actorId,
+                    createdAt = nowMs,
+                    coveredBatchIds = covered,
+                    leafBatchIds = leaves,
+                    digest = digest,
+                )
+            }
+            val rawBytesWritten = (if (compressGzip) openGzipFileSink(destPath).buffered() else SystemFileSystem.sink(destPath).buffered()).use { sink ->
                 VaultSnapshotStreaming.writeSnapshotToSink(
                     meta = meta,
-                    withNodes = { consumer -> withCheckpointNodesCursor(db, "vault_nodes", "ORDER BY created_at ASC, node_id ASC", consumer) },
+                    withNodes = { consumer -> withCheckpointNodesCursor(db, sourceTable, "ORDER BY created_at ASC, node_id ASC", consumer) },
                     sink = sink,
                 )
             }
-            meta to bytesWritten
+            val onDiskSize = if (compressGzip) {
+                SystemFileSystem.metadataOrNull(destPath)?.size
+                    ?: error("Exported GZIP snapshot file missing on disk")
+            } else {
+                rawBytesWritten
+            }
+            require(onDiskSize > 0L) { "Exported vault snapshot file is empty" }
+            meta to onDiskSize
         }
     }
 
@@ -2585,6 +2707,9 @@ class AccountVaultLedger(
         account: String,
         filePath: Path,
         remoteFileName: String? = null,
+        remoteFileId: String? = null,
+        remoteSizeBytes: Long = 0L,
+        remoteContentHash: String = "",
     ): Result<VaultSnapshotApplyStats> = withContext(Dispatchers.Default) {
         withPikoLock(lock) {
             val db = store.databaseFor(account)
@@ -2597,7 +2722,7 @@ class AccountVaultLedger(
 
                 db.transaction {
                     db.execute("DELETE FROM vault_checkpoint_staging")
-                    val header = SystemFileSystem.source(filePath).buffered().use { source ->
+                    val header = openAutoDecompressFileSource(filePath).use { source ->
                         VaultSnapshotStreaming.parseSnapshotSource(source) { node ->
                             upsertCheckpointNodeInTx(db, "vault_checkpoint_staging", node)
                         }
@@ -2616,6 +2741,18 @@ class AccountVaultLedger(
                         "Invalid vault checkpoint digest"
                     }
 
+                    val verifiedRecord = if (!remoteFileId.isNullOrBlank() && !remoteFileName.isNullOrBlank() && remoteSizeBytes > 0L) {
+                        VerifiedRemoteSnapshot(
+                            fileId = remoteFileId,
+                            fileName = remoteFileName,
+                            sizeBytes = remoteSizeBytes,
+                            contentHash = remoteContentHash,
+                            logicalDigest = header.digest,
+                        )
+                    } else {
+                        null
+                    }
+
                     val currentMeta = loadCheckpointMetaInDb(db)
                     val currentCovered = currentMeta?.coveredBatchIds?.toHashSet().orEmpty()
                     if (currentMeta != null && header.coveredBatchIds.all { it in currentCovered }) {
@@ -2623,6 +2760,9 @@ class AccountVaultLedger(
                         db.execute("DELETE FROM vault_checkpoint_staging")
                         if (remoteFileName != null) {
                             recordAppliedSnapshotFileInTx(db, remoteFileName)
+                        }
+                        if (verifiedRecord != null) {
+                            recordVerifiedRemoteSnapshotInTx(db, verifiedRecord)
                         }
                         return@transaction
                     }
@@ -2636,7 +2776,7 @@ class AccountVaultLedger(
                         leafBatchIds = header.leafBatchIds,
                         digest = header.digest,
                     )
-                    promoteReport = commitStagedCheckpointInTx(db, currentMeta, incomingMeta, remoteFileName)
+                    promoteReport = commitStagedCheckpointInTx(db, currentMeta, incomingMeta, remoteFileName, verifiedRecord)
                 }
 
                 if (!skippedAsCovered) {
@@ -2677,7 +2817,7 @@ class AccountVaultLedger(
                 var covered = false
                 db.transaction {
                     db.execute("DELETE FROM vault_checkpoint_staging")
-                    val header = SystemFileSystem.source(filePath).buffered().use { source ->
+                    val header = openAutoDecompressFileSource(filePath).use { source ->
                         VaultSnapshotStreaming.parseSnapshotSource(source) { node ->
                             upsertCheckpointNodeInTx(db, "vault_checkpoint_staging", node)
                         }
@@ -2711,6 +2851,9 @@ class AccountVaultLedger(
         account: String,
         meta: VaultCheckpointMeta,
         remoteFileName: String? = null,
+        remoteFileId: String? = null,
+        remoteSizeBytes: Long = 0L,
+        remoteContentHash: String = "",
     ): Boolean = withPikoLock(lock) {
         val db = store.databaseFor(account) ?: return@withPikoLock false
         runCatching {
@@ -2734,6 +2877,18 @@ class AccountVaultLedger(
                 db.execute("DELETE FROM vault_checkpoint")
                 if (remoteFileName != null) {
                     recordAppliedSnapshotFileInTx(db, remoteFileName)
+                }
+                if (!remoteFileId.isNullOrBlank() && !remoteFileName.isNullOrBlank() && remoteSizeBytes > 0L) {
+                    recordVerifiedRemoteSnapshotInTx(
+                        db,
+                        VerifiedRemoteSnapshot(
+                            fileId = remoteFileId,
+                            fileName = remoteFileName,
+                            sizeBytes = remoteSizeBytes,
+                            contentHash = remoteContentHash,
+                            logicalDigest = meta.digest,
+                        ),
+                    )
                 }
                 val leafSet = meta.leafBatchIds.toHashSet()
                 for (cid in meta.coveredBatchIds) {
@@ -2893,6 +3048,7 @@ class AccountVaultLedger(
         currentMeta: VaultCheckpointMeta?,
         incomingMeta: VaultCheckpointMeta,
         remoteFileName: String?,
+        verifiedRecord: VerifiedRemoteSnapshot? = null,
     ): PromoteReport {
         val currentCovered = currentMeta?.coveredBatchIds?.toHashSet().orEmpty()
         val incomingCovered = incomingMeta.coveredBatchIds.toHashSet()
@@ -2910,6 +3066,9 @@ class AccountVaultLedger(
         db.execute("DELETE FROM vault_checkpoint")
         if (remoteFileName != null) {
             recordAppliedSnapshotFileInTx(db, remoteFileName)
+        }
+        if (verifiedRecord != null) {
+            recordVerifiedRemoteSnapshotInTx(db, verifiedRecord)
         }
 
         val leafSet = chosenMeta.leafBatchIds.toHashSet()
@@ -3862,6 +4021,45 @@ class AccountVaultLedger(
         }
     }
 
+    private fun loadVerifiedRemoteSnapshotsInDb(db: PikoTreeDatabase): List<VerifiedRemoteSnapshot> {
+        val raw = db.scalarString("SELECT value FROM vault_ledger_meta WHERE key = ?", listOf(META_KEY_VERIFIED_REMOTE_SNAPSHOTS))
+            ?.takeIf { it.isNotBlank() } ?: return emptyList()
+        return runCatching {
+            json.decodeFromString(verifiedSnapshotListSerializer, raw)
+        }.getOrDefault(emptyList())
+    }
+
+    private fun recordVerifiedRemoteSnapshotInTx(db: PikoTreeDatabase, record: VerifiedRemoteSnapshot) {
+        val current = loadVerifiedRemoteSnapshotsInDb(db).toMutableList()
+        current.removeAll { it.fileId == record.fileId }
+        current.add(record)
+        val trimmed = if (current.size > MAX_TRACKED_VERIFIED_SNAPSHOTS) {
+            current.takeLast(MAX_TRACKED_VERIFIED_SNAPSHOTS)
+        } else {
+            current
+        }
+        db.execute(
+            "INSERT OR REPLACE INTO vault_ledger_meta(key, value) VALUES (?, ?)",
+            listOf(META_KEY_VERIFIED_REMOTE_SNAPSHOTS, json.encodeToString(verifiedSnapshotListSerializer, trimmed)),
+        )
+    }
+
+    private fun matchesVerifiedSnapshot(
+        verifiedList: List<VerifiedRemoteSnapshot>,
+        fileId: String,
+        fileName: String,
+        sizeBytes: Long,
+        contentHash: String,
+        expectedLogicalDigest: String?,
+    ): Boolean = verifiedList.any { v ->
+        v.fileId == fileId &&
+            v.fileName == fileName &&
+            v.sizeBytes > 0L &&
+            (sizeBytes <= 0L || v.sizeBytes == sizeBytes) &&
+            (contentHash.isBlank() || v.contentHash.isBlank() || v.contentHash.equals(contentHash, ignoreCase = true)) &&
+            (expectedLogicalDigest == null || v.logicalDigest.equals(expectedLogicalDigest, ignoreCase = true))
+    }
+
     private fun loadAppliedSnapshotFilesInDb(db: PikoTreeDatabase): Set<String> {
         val raw = db.scalarString("SELECT value FROM vault_ledger_meta WHERE key = ?", listOf(META_KEY_APPLIED_SNAPSHOTS))
             ?.takeIf { it.isNotBlank() } ?: return emptySet()
@@ -4477,6 +4675,7 @@ class AccountVaultLedger(
             classDiscriminator = "op"
         }
         private val stringListSerializer = ListSerializer(String.serializer())
+        private val verifiedSnapshotListSerializer = ListSerializer(VerifiedRemoteSnapshot.serializer())
         private val opListSerializer = ListSerializer(VaultOp.serializer())
         private val BATCH_META_ORDER: Comparator<BatchMeta> =
             compareBy<BatchMeta> { it.logicalClock }
