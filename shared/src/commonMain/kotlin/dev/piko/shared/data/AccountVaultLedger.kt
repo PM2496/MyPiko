@@ -44,6 +44,7 @@ private const val REAL_PARENT_PREFIX = "real:"
 private const val META_KEY_STATS_VERSION = "stats_schema_version"
 private const val META_KEY_APPLIED_SNAPSHOTS = "applied_snapshot_files"
 private const val META_KEY_VERIFIED_REMOTE_SNAPSHOTS = "verified_remote_snapshots_v1"
+private const val META_KEY_NON_PRUNABLE_SNAPSHOTS = "non_prunable_remote_snapshots_v1"
 private const val CURRENT_STATS_VERSION = "1"
 private const val MAX_TRACKED_APPLIED_SNAPSHOTS = 128
 private const val MAX_TRACKED_VERIFIED_SNAPSHOTS = 128
@@ -203,6 +204,7 @@ data class VerifiedRemoteSnapshot(
     val contentHash: String = "",
     val logicalDigest: String,
     val prunable: Boolean = true,
+    val dominatedByCheckpointDigest: String? = null,
 )
 
 sealed interface CheckpointExportResult {
@@ -2477,10 +2479,14 @@ class AccountVaultLedger(
 
     /**
      * Returns true ONLY when the exact remote snapshot object `(fileId, fileName, sizeBytes, contentHash)`
-     * was previously physically verified & merged into the monotonically growing local checkpoint
-     * WITHOUT unresolved equal-covered divergence (`prunable == true`), proving its covered batch
-     * set is safely superseded by the current checkpoint without re-downloading.
-     * Never authorizes deletion by filename alone.
+     * was previously physically verified (`prunable == true`) AND proven causally dominated by the
+     * target checkpoint digest (`dominatedByCheckpointDigest`), preventing stale or pre-upgrade
+     * authorizations from bypassing causal node-dominance verification after a divergent merge.
+     *
+     * When [verifyActiveNodesDominateCurrentCheckpoint] is true (used by normal compaction before
+     * `vault_nodes` is retired into `vault_checkpoint_nodes`), allows transitive proof
+     * `other ≼ currentCheckpoint ≼ vault_nodes` iff SQLite confirms `vault_nodes` causally
+     * dominates `vault_checkpoint_nodes`.
      */
     fun isSnapshotProvenCoveredByCurrentCheckpoint(
         account: String,
@@ -2488,10 +2494,22 @@ class AccountVaultLedger(
         fileName: String,
         sizeBytes: Long,
         contentHash: String = "",
+        targetCheckpointDigest: String? = null,
+        verifyActiveNodesDominateCurrentCheckpoint: Boolean = false,
     ): Boolean = withPikoLock(lock) {
         val db = store.databaseFor(account) ?: return@withPikoLock false
-        loadCheckpointMetaInDb(db) ?: return@withPikoLock false
+        val currentMeta = loadCheckpointMetaInDb(db) ?: return@withPikoLock false
         if (fileId.isBlank() || sizeBytes <= 0L) return@withPikoLock false
+        val expectedDominatorDigest = when {
+            !verifyActiveNodesDominateCurrentCheckpoint -> targetCheckpointDigest ?: currentMeta.digest
+            targetCheckpointDigest != null && targetCheckpointDigest.equals(currentMeta.digest, ignoreCase = true) -> currentMeta.digest
+            else -> {
+                if (!isTableDominatedByTableInTx(db, "vault_checkpoint_nodes", "vault_nodes")) {
+                    return@withPikoLock false
+                }
+                currentMeta.digest
+            }
+        }
         matchesVerifiedSnapshot(
             verifiedList = loadVerifiedRemoteSnapshotsInDb(db),
             fileId = fileId,
@@ -2500,6 +2518,7 @@ class AccountVaultLedger(
             contentHash = contentHash,
             expectedLogicalDigest = null,
             requirePrunable = true,
+            requiredDominatedByDigest = expectedDominatorDigest,
         )
     }
 
@@ -2851,7 +2870,10 @@ class AccountVaultLedger(
                                 recordAppliedSnapshotFileInTx(db, remoteFileName)
                             }
                             if (verifiedRecord != null) {
-                                recordVerifiedRemoteSnapshotInTx(db, verifiedRecord)
+                                recordVerifiedRemoteSnapshotInTx(
+                                    db,
+                                    verifiedRecord.copy(dominatedByCheckpointDigest = currentMeta.digest),
+                                )
                             }
                             return@transaction
                         }
@@ -2875,7 +2897,11 @@ class AccountVaultLedger(
                         currentMeta = currentMeta,
                         incomingMeta = incomingMeta,
                         remoteFileName = remoteFileName,
-                        verifiedRecord = if (incomingSubsetOfCurrent) verifiedRecord?.copy(prunable = false) else verifiedRecord,
+                        verifiedRecord = if (incomingSubsetOfCurrent) {
+                            verifiedRecord?.copy(prunable = false, dominatedByCheckpointDigest = null)
+                        } else {
+                            verifiedRecord
+                        },
                         forceMerge = incomingSubsetOfCurrent,
                     )
                 }
@@ -2957,6 +2983,7 @@ class AccountVaultLedger(
                                     !recordRemoteFileName.isNullOrBlank() &&
                                     recordRemoteSizeBytes > 0L
                                 ) {
+                                    val dominatorDigest = if (useActiveNodesAsReference) null else loadCheckpointMetaInDb(db)?.digest
                                     recordAppliedSnapshotFileInTx(db, recordRemoteFileName)
                                     recordVerifiedRemoteSnapshotInTx(
                                         db,
@@ -2967,6 +2994,7 @@ class AccountVaultLedger(
                                             contentHash = recordRemoteContentHash,
                                             logicalDigest = header.digest,
                                             prunable = true,
+                                            dominatedByCheckpointDigest = dominatorDigest,
                                         ),
                                     )
                                 }
@@ -3011,10 +3039,18 @@ class AccountVaultLedger(
                     PikoLog.w(LEDGER_TAG, "Skipped local checkpoint retirement: vault_nodes changed after snapshot export")
                     return@transaction
                 }
+                val prevMeta = loadCheckpointMetaInDb(db)
+                val prevDominatedByNew = prevMeta != null && (
+                    prevMeta.digest.equals(meta.digest, ignoreCase = true) ||
+                        isTableDominatedByTableInTx(db, "vault_checkpoint_nodes", "vault_nodes")
+                    )
                 db.execute("DELETE FROM vault_checkpoint_nodes")
                 db.execute("INSERT INTO vault_checkpoint_nodes SELECT * FROM vault_nodes")
                 writeCheckpointMetaInTx(db, meta)
                 db.execute("DELETE FROM vault_checkpoint")
+                if (prevDominatedByNew) {
+                    promoteDominatedCheckpointDigestInTx(db, fromDigest = prevMeta.digest, toDigest = meta.digest)
+                }
                 if (remoteFileName != null) {
                     recordAppliedSnapshotFileInTx(db, remoteFileName)
                 }
@@ -3027,6 +3063,8 @@ class AccountVaultLedger(
                             sizeBytes = remoteSizeBytes,
                             contentHash = remoteContentHash,
                             logicalDigest = meta.digest,
+                            prunable = true,
+                            dominatedByCheckpointDigest = meta.digest,
                         ),
                     )
                 }
@@ -3062,15 +3100,6 @@ class AccountVaultLedger(
                     snapshot.nodes,
                 )
                 require(expected.equals(snapshot.digest, ignoreCase = true)) { "Invalid vault checkpoint digest" }
-                val currentMeta = loadCheckpointMetaInDb(db)
-                if (currentMeta != null &&
-                    snapshot.coveredBatchIds.all { it in currentMeta.coveredBatchIds.toHashSet() }
-                ) {
-                    if (remoteFileName != null) {
-                        db.transaction { recordAppliedSnapshotFileInTx(db, remoteFileName) }
-                    }
-                    return@runCatching emptySet()
-                }
                 val prevRealAnchors = _projection.value.realFoldersWithVault
                 val incomingMeta = VaultCheckpointMeta(
                     schema = snapshot.schema,
@@ -3081,14 +3110,39 @@ class AccountVaultLedger(
                     leafBatchIds = snapshot.leafBatchIds,
                     digest = snapshot.digest,
                 )
-                lateinit var promoteReport: PromoteReport
+                var skippedAsCovered = false
+                var promoteReport = PromoteReport(promotedAny = false, promotedCount = 0, usedFullReplay = false, touchedFolders = emptySet())
                 db.transaction {
                     db.execute("DELETE FROM vault_checkpoint_staging")
                     for (node in snapshot.nodes) {
                         upsertCheckpointNodeInTx(db, "vault_checkpoint_staging", node)
                     }
-                    promoteReport = commitStagedCheckpointInTx(db, currentMeta, incomingMeta, remoteFileName)
+                    val currentMeta = loadCheckpointMetaInDb(db)
+                    val currentCovered = currentMeta?.coveredBatchIds?.toHashSet().orEmpty()
+                    val incomingCovered = snapshot.coveredBatchIds.toHashSet()
+                    val incomingSubsetOfCurrent = currentMeta != null && incomingCovered.all { it in currentCovered }
+                    if (incomingSubsetOfCurrent) {
+                        val dominatedByCurrent = (incomingCovered.size == currentCovered.size &&
+                            snapshot.digest.equals(currentMeta.digest, ignoreCase = true)) ||
+                            isTableDominatedByTableInTx(db, "vault_checkpoint_staging", "vault_checkpoint_nodes")
+                        if (dominatedByCurrent) {
+                            skippedAsCovered = true
+                            db.execute("DELETE FROM vault_checkpoint_staging")
+                            if (remoteFileName != null) {
+                                recordAppliedSnapshotFileInTx(db, remoteFileName)
+                            }
+                            return@transaction
+                        }
+                    }
+                    promoteReport = commitStagedCheckpointInTx(
+                        db = db,
+                        currentMeta = currentMeta,
+                        incomingMeta = incomingMeta,
+                        remoteFileName = remoteFileName,
+                        forceMerge = incomingSubsetOfCurrent,
+                    )
                 }
+                if (skippedAsCovered) return@runCatching emptySet()
                 publishProjectionLocked(account, db, bumpRevision = true)
                 val touched = LinkedHashSet<String>()
                 touched += prevRealAnchors
@@ -3139,13 +3193,20 @@ class AccountVaultLedger(
 
                     val currentMeta = loadCheckpointMetaInDb(db)
                     val currentCovered = currentMeta?.coveredBatchIds?.toHashSet().orEmpty()
-                    if (currentMeta != null && header.coveredBatchIds.all { it in currentCovered }) {
-                        skippedAsCovered = true
-                        db.execute("DELETE FROM vault_checkpoint_staging")
-                        if (remoteFileName != null) {
-                            recordAppliedSnapshotFileInTx(db, remoteFileName)
+                    val incomingCovered = header.coveredBatchIds.toHashSet()
+                    val incomingSubsetOfCurrent = currentMeta != null && incomingCovered.all { it in currentCovered }
+                    if (incomingSubsetOfCurrent) {
+                        val dominatedByCurrent = (incomingCovered.size == currentCovered.size &&
+                            header.digest.equals(currentMeta.digest, ignoreCase = true)) ||
+                            isTableDominatedByTableInTx(db, "vault_checkpoint_staging", "vault_checkpoint_nodes")
+                        if (dominatedByCurrent) {
+                            skippedAsCovered = true
+                            db.execute("DELETE FROM vault_checkpoint_staging")
+                            if (remoteFileName != null) {
+                                recordAppliedSnapshotFileInTx(db, remoteFileName)
+                            }
+                            return@transaction
                         }
-                        return@transaction
                     }
 
                     val incomingMeta = VaultCheckpointMeta(
@@ -3157,7 +3218,13 @@ class AccountVaultLedger(
                         leafBatchIds = header.leafBatchIds,
                         digest = header.digest,
                     )
-                    promoteReport = commitStagedCheckpointInTx(db, currentMeta, incomingMeta, remoteFileName)
+                    promoteReport = commitStagedCheckpointInTx(
+                        db = db,
+                        currentMeta = currentMeta,
+                        incomingMeta = incomingMeta,
+                        remoteFileName = remoteFileName,
+                        forceMerge = incomingSubsetOfCurrent,
+                    )
                 }
 
                 if (!skippedAsCovered) {
@@ -3194,38 +3261,51 @@ class AccountVaultLedger(
         val currentCovered = currentMeta?.coveredBatchIds?.toHashSet().orEmpty()
         val incomingCovered = incomingMeta.coveredBatchIds.toHashSet()
         var effectiveVerifiedRecord = verifiedRecord
+        var promotePreviousDominatorDigest: String? = null
         val chosenMeta = when {
-            forceMerge && currentMeta != null -> mergeStagedCheckpointInTx(db, currentMeta, incomingMeta)
+            forceMerge && currentMeta != null -> {
+                effectiveVerifiedRecord = effectiveVerifiedRecord?.copy(dominatedByCheckpointDigest = null)
+                mergeStagedCheckpointInTx(db, currentMeta, incomingMeta)
+            }
             currentMeta == null -> {
                 db.execute("DELETE FROM vault_checkpoint_nodes")
                 db.execute("INSERT INTO vault_checkpoint_nodes SELECT * FROM vault_checkpoint_staging")
+                effectiveVerifiedRecord = effectiveVerifiedRecord?.copy(dominatedByCheckpointDigest = incomingMeta.digest)
                 incomingMeta
             }
             currentMeta.coveredBatchIds.all { it in incomingCovered } -> {
                 // Reverse P1-NEW-01 guard: only overwrite local checkpoint directly when incoming
-                // strictly dominates every local checkpoint node; otherwise deterministically merge
-                // so local winning tie-break state is never clobbered by a larger batch set!
+                // strictly causally dominates every local checkpoint node; otherwise deterministically
+                // merge without promoting prior pruning proofs!
                 val incomingDominatesCurrent = currentMeta.digest.equals(incomingMeta.digest, ignoreCase = true) ||
                     isTableDominatedByTableInTx(db, "vault_checkpoint_nodes", "vault_checkpoint_staging")
                 if (incomingDominatesCurrent) {
                     db.execute("DELETE FROM vault_checkpoint_nodes")
                     db.execute("INSERT INTO vault_checkpoint_nodes SELECT * FROM vault_checkpoint_staging")
+                    promotePreviousDominatorDigest = currentMeta.digest
+                    effectiveVerifiedRecord = effectiveVerifiedRecord?.copy(dominatedByCheckpointDigest = incomingMeta.digest)
                     incomingMeta
                 } else {
                     PikoLog.w(
                         LEDGER_TAG,
                         "Incoming superset snapshot ($remoteFileName) does not dominate local checkpoint nodes; merging deterministically and marking non-prunable",
                     )
-                    effectiveVerifiedRecord = effectiveVerifiedRecord?.copy(prunable = false)
+                    effectiveVerifiedRecord = effectiveVerifiedRecord?.copy(prunable = false, dominatedByCheckpointDigest = null)
                     mergeStagedCheckpointInTx(db, currentMeta, incomingMeta)
                 }
             }
             incomingMeta.coveredBatchIds.all { it in currentCovered } -> currentMeta
-            else -> mergeStagedCheckpointInTx(db, currentMeta, incomingMeta)
+            else -> {
+                effectiveVerifiedRecord = effectiveVerifiedRecord?.copy(dominatedByCheckpointDigest = null)
+                mergeStagedCheckpointInTx(db, currentMeta, incomingMeta)
+            }
         }
         db.execute("DELETE FROM vault_checkpoint_staging")
         writeCheckpointMetaInTx(db, chosenMeta)
         db.execute("DELETE FROM vault_checkpoint")
+        if (promotePreviousDominatorDigest != null) {
+            promoteDominatedCheckpointDigestInTx(db, fromDigest = promotePreviousDominatorDigest, toDigest = chosenMeta.digest)
+        }
         if (remoteFileName != null) {
             recordAppliedSnapshotFileInTx(db, remoteFileName)
         }
@@ -4151,39 +4231,110 @@ class AccountVaultLedger(
         }
     }
 
-    private fun loadVerifiedRemoteSnapshotsInDb(db: PikoTreeDatabase): List<VerifiedRemoteSnapshot> {
-        val raw = db.scalarString("SELECT value FROM vault_ledger_meta WHERE key = ?", listOf(META_KEY_VERIFIED_REMOTE_SNAPSHOTS))
+    private fun loadVerifiedSnapshotBucketInDb(db: PikoTreeDatabase, key: String): List<VerifiedRemoteSnapshot> {
+        val raw = db.scalarString("SELECT value FROM vault_ledger_meta WHERE key = ?", listOf(key))
             ?.takeIf { it.isNotBlank() } ?: return emptyList()
         return runCatching {
             json.decodeFromString(verifiedSnapshotListSerializer, raw)
         }.getOrDefault(emptyList())
     }
 
+    private fun loadVerifiedRemoteSnapshotsInDb(db: PikoTreeDatabase): List<VerifiedRemoteSnapshot> {
+        // P2-02: merge separate non-prunable store with capped prunable cache (backward compatible
+        // with legacy DBs that stored non-prunable entries inside verified_remote_snapshots_v1).
+        val nonPrunable = loadVerifiedSnapshotBucketInDb(db, META_KEY_NON_PRUNABLE_SNAPSHOTS)
+        val regular = loadVerifiedSnapshotBucketInDb(db, META_KEY_VERIFIED_REMOTE_SNAPSHOTS)
+        if (nonPrunable.isEmpty()) return regular
+        if (regular.isEmpty()) return nonPrunable
+        val nonPrunableIds = nonPrunable.mapTo(HashSet()) { it.fileId }
+        return nonPrunable + regular.filterNot { it.fileId in nonPrunableIds }
+    }
+
     private fun recordVerifiedRemoteSnapshotInTx(db: PikoTreeDatabase, record: VerifiedRemoteSnapshot) {
-        val current = loadVerifiedRemoteSnapshotsInDb(db).toMutableList()
+        val existingNonPrunableBucket = loadVerifiedSnapshotBucketInDb(db, META_KEY_NON_PRUNABLE_SNAPSHOTS).toMutableList()
+        val existingRegularBucket = loadVerifiedSnapshotBucketInDb(db, META_KEY_VERIFIED_REMOTE_SNAPSHOTS).toMutableList()
+        // Migrate any legacy non-prunable entries out of the regular bucket into the dedicated store.
+        val legacyNonPrunable = existingRegularBucket.filter { !it.prunable }
+        if (legacyNonPrunable.isNotEmpty()) {
+            existingRegularBucket.removeAll { !it.prunable }
+            for (legacy in legacyNonPrunable) {
+                if (existingNonPrunableBucket.none { it.fileId == legacy.fileId }) {
+                    existingNonPrunableBucket.add(legacy)
+                }
+            }
+        }
         // P1-NEW-02 monotonic guard: never allow routine re-verification to silently promote a
         // physical snapshot that was previously marked non-prunable (`prunable == false`) back to
-        // `prunable == true`.
-        val existingNonPrunable = current.any { v ->
-            !v.prunable &&
-                v.fileId == record.fileId &&
+        // `prunable == true` or attach a pruning proof to it.
+        val alreadyNonPrunable = existingNonPrunableBucket.any { v ->
+            v.fileId == record.fileId &&
                 v.fileName == record.fileName &&
                 v.sizeBytes == record.sizeBytes &&
                 (record.contentHash.isBlank() || v.contentHash.isBlank() || v.contentHash.equals(record.contentHash, ignoreCase = true))
         }
-        val effectiveRecord = if (existingNonPrunable) record.copy(prunable = false) else record
-        current.removeAll { it.fileId == effectiveRecord.fileId }
-        current.add(effectiveRecord)
-        // P2-02 eviction protection: retain unresolved non-prunable records ahead of ordinary
-        // prunable entries so routine sync traffic never evicts divergence guards.
-        val nonPrunable = current.filter { !it.prunable }.takeLast(MAX_TRACKED_VERIFIED_SNAPSHOTS)
-        val keepPrunable = (MAX_TRACKED_VERIFIED_SNAPSHOTS - nonPrunable.size).coerceAtLeast(0)
-        val prunable = current.filter { it.prunable }.takeLast(keepPrunable)
-        val trimmed = nonPrunable + prunable
+        val effectiveRecord = if (alreadyNonPrunable || !record.prunable) {
+            record.copy(prunable = false, dominatedByCheckpointDigest = null)
+        } else {
+            record
+        }
+
+        if (!effectiveRecord.prunable) {
+            existingRegularBucket.removeAll { it.fileId == effectiveRecord.fileId }
+            existingNonPrunableBucket.removeAll { it.fileId == effectiveRecord.fileId }
+            existingNonPrunableBucket.add(effectiveRecord)
+        } else {
+            existingNonPrunableBucket.removeAll { it.fileId == effectiveRecord.fileId }
+            existingRegularBucket.removeAll { it.fileId == effectiveRecord.fileId }
+            existingRegularBucket.add(effectiveRecord)
+        }
+        val trimmedRegular = if (existingRegularBucket.size > MAX_TRACKED_VERIFIED_SNAPSHOTS) {
+            existingRegularBucket.takeLast(MAX_TRACKED_VERIFIED_SNAPSHOTS)
+        } else {
+            existingRegularBucket
+        }
         db.execute(
             "INSERT OR REPLACE INTO vault_ledger_meta(key, value) VALUES (?, ?)",
-            listOf(META_KEY_VERIFIED_REMOTE_SNAPSHOTS, json.encodeToString(verifiedSnapshotListSerializer, trimmed)),
+            listOf(META_KEY_VERIFIED_REMOTE_SNAPSHOTS, json.encodeToString(verifiedSnapshotListSerializer, trimmedRegular)),
         )
+        if (existingNonPrunableBucket.isNotEmpty()) {
+            db.execute(
+                "INSERT OR REPLACE INTO vault_ledger_meta(key, value) VALUES (?, ?)",
+                listOf(META_KEY_NON_PRUNABLE_SNAPSHOTS, json.encodeToString(verifiedSnapshotListSerializer, existingNonPrunableBucket)),
+            )
+        } else {
+            db.execute("DELETE FROM vault_ledger_meta WHERE key = ?", listOf(META_KEY_NON_PRUNABLE_SNAPSHOTS))
+        }
+    }
+
+    /**
+     * Transitive dominance promotion: ONLY called after proving `fromDigest ≼_causal toDigest`.
+     * Updates existing `prunable == true` records whose `dominatedByCheckpointDigest == fromDigest`
+     * to `toDigest`, while leaving all `prunable == false`, `null`, or mismatched-digest records
+     * untouched.
+     */
+    private fun promoteDominatedCheckpointDigestInTx(
+        db: PikoTreeDatabase,
+        fromDigest: String,
+        toDigest: String,
+    ) {
+        if (fromDigest.isBlank() || toDigest.isBlank() || fromDigest.equals(toDigest, ignoreCase = true)) return
+        val regular = loadVerifiedSnapshotBucketInDb(db, META_KEY_VERIFIED_REMOTE_SNAPSHOTS)
+        if (regular.isEmpty()) return
+        var changed = false
+        val updated = regular.map { v ->
+            if (v.prunable && v.dominatedByCheckpointDigest != null && v.dominatedByCheckpointDigest.equals(fromDigest, ignoreCase = true)) {
+                changed = true
+                v.copy(dominatedByCheckpointDigest = toDigest)
+            } else {
+                v
+            }
+        }
+        if (changed) {
+            db.execute(
+                "INSERT OR REPLACE INTO vault_ledger_meta(key, value) VALUES (?, ?)",
+                listOf(META_KEY_VERIFIED_REMOTE_SNAPSHOTS, json.encodeToString(verifiedSnapshotListSerializer, updated)),
+            )
+        }
     }
 
     private fun matchesVerifiedSnapshot(
@@ -4194,8 +4345,12 @@ class AccountVaultLedger(
         contentHash: String,
         expectedLogicalDigest: String?,
         requirePrunable: Boolean = false,
+        requiredDominatedByDigest: String? = null,
     ): Boolean = verifiedList.any { v ->
         (!requirePrunable || v.prunable) &&
+            (requiredDominatedByDigest == null ||
+                (!v.dominatedByCheckpointDigest.isNullOrBlank() &&
+                    v.dominatedByCheckpointDigest.equals(requiredDominatedByDigest, ignoreCase = true))) &&
             v.fileId == fileId &&
             v.fileName == fileName &&
             v.sizeBytes > 0L &&

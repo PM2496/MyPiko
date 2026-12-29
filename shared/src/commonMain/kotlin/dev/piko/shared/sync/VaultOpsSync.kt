@@ -1002,34 +1002,40 @@ class VaultOpsSync(
                 return false
             }
 
-            // Concurrent compaction guard: deterministically elect the single highest-ordered COMPLETE
-            // snapshot as canonical using the same comparator as pruneRedundantRemoteHistory.
+            // P2-01 + P1-01 guard: check whether ANY concurrent peer snapshot appeared during our
+            // upload BEFORE checking canonical winner election, so both lower-ordered AND
+            // higher-ordered concurrent snapshots trigger PENDING_RETRY (bounded follow-up sync)
+            // without deleting remote files or entering compaction failure backoff.
             val completeSnapshots = freshListing.filter(::isCompleteSnapshotFile)
+            val concurrentPeer = completeSnapshots.firstOrNull {
+                it.id != confirmedSnap.id && it.id !in preCompactionSnapshotIds
+            }
+            if (concurrentPeer != null) {
+                PikoLog.i(
+                    TAG,
+                    "VaultOpsSync[#$round] compaction deferred remote cleanup: concurrent peer snapshot ${concurrentPeer.name} appeared during upload",
+                )
+                shouldBackoffOnAbort = false
+                return true
+            }
             val canonicalSnap = completeSnapshots.maxWithOrNull(CANONICAL_SNAPSHOT_ORDER) ?: return false
             if (canonicalSnap.id != confirmedSnap.id) return false
 
             val coveredSet = meta.coveredBatchIds.toHashSet()
-            // P1-01 guard: NEVER delete a peer snapshot that appeared concurrently after our initial
-            // remote listing (it has not been pulled/merged through applyCheckpointSnapshotFile yet!).
-            // For pre-existing unverified snapshots (e.g. legacy .json upgraded from older version),
-            // require unified node-dominance verification before pruning.
+            // For pre-existing unverified snapshots (e.g. legacy .json upgraded from older version
+            // or stale pre-merge records lacking target checkpoint dominance proof), require
+            // unified causal node-dominance verification before pruning.
             val obsoleteSnapshots = ArrayList<String>()
             for (other in completeSnapshots) {
                 if (other.id == confirmedSnap.id) continue
-                if (other.id !in preCompactionSnapshotIds) {
-                    PikoLog.i(
-                        TAG,
-                        "VaultOpsSync[#$round] compaction deferred remote cleanup: concurrent peer snapshot ${other.name} appeared during upload",
-                    )
-                    shouldBackoffOnAbort = false
-                    return true
-                }
                 if (ledger.isSnapshotProvenCoveredByCurrentCheckpoint(
                         account = account,
                         fileId = other.id,
                         fileName = other.name,
                         sizeBytes = other.sizeBytes,
                         contentHash = other.hash,
+                        targetCheckpointDigest = meta.digest,
+                        verifyActiveNodesDominateCurrentCheckpoint = !migratingUncompressed,
                     )
                 ) {
                     obsoleteSnapshots += other.id

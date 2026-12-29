@@ -37,6 +37,13 @@ val isReleaseTaskRequested = gradle.startParameter.taskNames.any {
 val enableAbiSplits = providers.gradleProperty("piko.enableAbiSplits")
     .map { it.toBoolean() }
     .orElse(isReleaseTaskRequested)
+val requestedAbiFilters = providers.gradleProperty("piko.abiFilters")
+    .map { raw -> raw.split(',').map(String::trim).filter(String::isNotEmpty) }
+    .orElse(emptyList())
+val effectiveAbiList = requestedAbiFilters.get().ifEmpty { listOf("arm64-v8a", "armeabi-v7a", "x86_64") }
+val includeUniversalApk = providers.gradleProperty("piko.includeUniversalApk")
+    .map { it.toBoolean() }
+    .orElse(requestedAbiFilters.get().isEmpty())
 
 android {
     namespace = "dev.piko"
@@ -49,8 +56,8 @@ android {
         abi {
             isEnable = enableAbiSplits.get()
             reset()
-            include("arm64-v8a", "armeabi-v7a", "x86_64")
-            isUniversalApk = true
+            include(*effectiveAbiList.toTypedArray())
+            isUniversalApk = includeUniversalApk.get()
         }
     }
 
@@ -64,7 +71,7 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         if (!enableAbiSplits.get()) {
             ndk {
-                abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+                abiFilters += effectiveAbiList
             }
         }
     }
