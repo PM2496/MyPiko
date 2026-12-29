@@ -3198,7 +3198,12 @@ class VaultOpsSyncResilienceAndScaleTest {
                     }
 
                     val syncConc = VaultOpsSync(provConc, repoConc, scope, MutableStateFlow(true), pushDelayMs = 50_000L, compactionThreshold = 512, useGzipSnapshots = true, autoMigrateUncompressedSnapshot = true)
-                    assertTrue(syncConc.syncNow())
+                    val concRound1 = syncConc.syncAccount(acct).getOrThrow()
+                    assertEquals(
+                        VaultOpsSyncOutcome.PENDING_RETRY,
+                        concRound1,
+                        "P2-01: compaction deferred by concurrent peer snapshot must signal PENDING_RETRY for automatic follow-up sync",
+                    )
                     assertTrue(concurrentBId.isNotBlank(), "Concurrent peer B snapshot must have been uploaded mid-compaction")
                     val filesAfterRound1 = serverConc.children(opsConc.id).map { it.id }.toSet()
                     assertTrue(concurrentBId in filesAfterRound1, "P1-01: Compaction MUST NOT delete a concurrently uploaded divergent peer snapshot!")
@@ -3306,6 +3311,167 @@ class VaultOpsSyncResilienceAndScaleTest {
             } finally {
                 workLeg.deleteRecursively()
             }
+
+            // --- 7. Round-23 P1-NEW-01: strict-subset divergent snapshot MUST merge & survive compaction/prune, and swapped pull order MUST converge ---
+            val serverSub = FakePikPakServer()
+            val anchorSub = serverSub.addFolder("VaultSub")
+            val workSubA = Files.createTempDirectory("piko-r23-sub-a").toFile()
+            val workSubB = Files.createTempDirectory("piko-r23-sub-b").toFile()
+            try {
+                val httpSub = serverSub.httpClient()
+                val provSubA = serverSub.provider(makeClient(httpSub, acct))
+                val provSubB = serverSub.provider(makeClient(httpSub, acct))
+                val pikoSub = serverSub.addFolder(".piko")
+                val opsSub = serverSub.addFolder(VaultOpsSync.SUBFOLDER_NAME, pikoSub.id)
+                var injectStrictSubsetB: (() -> Unit)? = null
+                val repoSubA = object : PikoDriveRepository(provSubA, MemoryPreferences(), durableDatabaseFactory = DesktopPikoTreeDatabaseFactory(workSubA)) {
+                    override suspend fun uploadBytes(parentId: String, name: String, bytes: ByteArray): Result<String> = runCatching {
+                        serverSub.addFile(name, parentId, content = bytes).id
+                    }
+                    override suspend fun uploadFile(parentId: String, name: String, sourcePath: kotlinx.io.files.Path, size: Long): Result<String> = runCatching {
+                        injectStrictSubsetB?.invoke()
+                        injectStrictSubsetB = null
+                        val bytes = SystemFileSystem.source(sourcePath).buffered().use { it.readByteArray() }
+                        serverSub.addFile(name, parentId, content = bytes).id
+                    }
+                }
+                val repoSubB = object : PikoDriveRepository(provSubB, MemoryPreferences(), durableDatabaseFactory = DesktopPikoTreeDatabaseFactory(workSubB)) {
+                    override suspend fun uploadBytes(parentId: String, name: String, bytes: ByteArray): Result<String> = runCatching {
+                        serverSub.addFile(name, parentId, content = bytes).id
+                    }
+                    override suspend fun uploadFile(parentId: String, name: String, sourcePath: kotlinx.io.files.Path, size: Long): Result<String> = runCatching {
+                        val bytes = SystemFileSystem.source(sourcePath).buffered().use { it.readByteArray() }
+                        serverSub.addFile(name, parentId, content = bytes).id
+                    }
+                }
+                val ledgerSubA = repoSubA.vaultLedger!!
+                val ledgerSubB = repoSubB.vaultLedger!!
+                try {
+                    val covAB = listOf("actX-1-111111111111", "actX-2-222222222222")
+                    val covAPlus3 = listOf("actX-1-111111111111", "actX-2-222222222222", "actZ-3-333333333333")
+                    val nodeDisputedA = VaultCheckpointNode("nSub", false, anchorSub.id, "a_state.mp4", 10L, "GSUB", createdAt = 100L, updatedAt = 200L, updatedClock = 200L, updatedActor = "X")
+                    val nodeDisputedB = VaultCheckpointNode("nSub", false, anchorSub.id, "zz_b_wins.mp4", 10L, "GSUB", createdAt = 100L, updatedAt = 200L, updatedClock = 200L, updatedActor = "X")
+                    val nodeExtra3 = VaultCheckpointNode("nBatch3", false, anchorSub.id, "extra3.mp4", 20L, "GEX3", createdAt = 300L, updatedAt = 300L, updatedClock = 300L, updatedActor = "actZ")
+
+                    // A has superset {1, 2, 3} with losing state on nSub + extra node nBatch3; B has strict subset {1, 2} with winning state on nSub!
+                    val snapSubA = VaultCheckpointSnapshot(1, 500L, "actZ", 500L, covAPlus3, listOf("actZ-3-333333333333"), listOf(nodeDisputedA, nodeExtra3), AccountVaultLedger.computeSnapshotDigest(500L, "actZ", covAPlus3, listOf("actZ-3-333333333333"), listOf(nodeDisputedA, nodeExtra3)))
+                    val snapSubB = VaultCheckpointSnapshot(1, 450L, "actA", 450L, covAB, listOf("actX-2-222222222222"), listOf(nodeDisputedB), AccountVaultLedger.computeSnapshotDigest(450L, "actA", covAB, listOf("actX-2-222222222222"), listOf(nodeDisputedB)))
+                    val nameSubAPlain = "${VaultOpsSync.SNAPSHOT_PREFIX}0000000000000500-actZ-${snapSubA.digest.take(12)}.json"
+                    val nameSubBPlain = "${VaultOpsSync.SNAPSHOT_PREFIX}0000000000000450-actA-${snapSubB.digest.take(12)}.json"
+                    val bytesSubA = AccountVaultLedger.encodeSnapshot(snapSubA).encodeToByteArray()
+                    val bytesSubB = AccountVaultLedger.encodeSnapshot(snapSubB).encodeToByteArray()
+
+                    val remSubA = serverSub.addFile(nameSubAPlain, opsSub.id, content = bytesSubA)
+                    val pSubA = kotlinx.io.files.Path(tmpDir.resolve("subA.json").absolutePath)
+                    val pSubB = kotlinx.io.files.Path(tmpDir.resolve("subB.json").absolutePath)
+                    SystemFileSystem.sink(pSubA).buffered().use { it.write(bytesSubA) }
+                    SystemFileSystem.sink(pSubB).buffered().use { it.write(bytesSubB) }
+                    ledgerSubA.applyCheckpointSnapshotFile(acct, pSubA, remoteFileName = nameSubAPlain, remoteFileId = remSubA.id, remoteSizeBytes = bytesSubA.size.toLong()).getOrThrow()
+
+                    var strictSubBId = ""
+                    injectStrictSubsetB = {
+                        strictSubBId = serverSub.addFile(nameSubBPlain, opsSub.id, content = bytesSubB).id
+                    }
+
+                    val syncSubA = VaultOpsSync(provSubA, repoSubA, scope, MutableStateFlow(true), pushDelayMs = 50_000L, compactionThreshold = 512, useGzipSnapshots = true, autoMigrateUncompressedSnapshot = true)
+                    // Round 1: A uploads {1,2,3} .json.gz, sees concurrent strict-subset B -> defers cleanup & returns PENDING_RETRY
+                    assertEquals(VaultOpsSyncOutcome.PENDING_RETRY, syncSubA.syncAccount(acct).getOrThrow())
+                    assertTrue(strictSubBId.isNotBlank())
+                    assertTrue(strictSubBId in serverSub.children(opsSub.id).map { it.id }, "Round 1 must not delete concurrent strict-subset B")
+
+                    // Round 2: A pulls strict-subset B -> MUST detect non-dominated node nSub, merge zz_b_wins.mp4, AND keep B preserved on remote!
+                    assertTrue(syncSubA.syncNow())
+                    assertEquals("zz_b_wins.mp4", ledgerSubA.activeNodesSnapshot()["nSub"]?.name, "P1-NEW-01: strict-subset divergent snapshot MUST merge winning state instead of being skipped!")
+                    assertEquals("extra3.mp4", ledgerSubA.activeNodesSnapshot()["nBatch3"]?.name, "Superset batch-3 node must be preserved after merging strict-subset B")
+                    assertTrue(strictSubBId in serverSub.children(opsSub.id).map { it.id }, "P1-NEW-01: unmerged/divergent strict-subset snapshot B MUST NOT be pruned!")
+
+                    // Reverse pull order: Device B starts with {1, 2} (zz_b_wins.mp4) and pulls A's superset {1, 2, 3} (a_state.mp4) -> MUST merge (not clobber!) and converge to identical digest!
+                    ledgerSubB.applyCheckpointSnapshotFile(acct, pSubB, remoteFileName = nameSubBPlain, remoteFileId = strictSubBId, remoteSizeBytes = bytesSubB.size.toLong()).getOrThrow()
+                    ledgerSubB.applyCheckpointSnapshotFile(acct, pSubA, remoteFileName = nameSubAPlain, remoteFileId = remSubA.id, remoteSizeBytes = bytesSubA.size.toLong()).getOrThrow()
+                    assertEquals("zz_b_wins.mp4", ledgerSubB.activeNodesSnapshot()["nSub"]?.name, "Reverse pull of superset A MUST NOT clobber local winning state on B!")
+                    assertEquals("extra3.mp4", ledgerSubB.activeNodesSnapshot()["nBatch3"]?.name)
+                    assertEquals(ledgerSubA.checkpointMeta(acct)!!.digest, ledgerSubB.checkpointMeta(acct)!!.digest, "Swapped pull order between superset A and strict-subset B MUST converge to identical digest!")
+                } finally {
+                    repoSubA.durableStore?.close()
+                    repoSubB.durableStore?.close()
+                }
+            } finally {
+                workSubA.deleteRecursively()
+                workSubB.deleteRecursively()
+            }
+
+            // --- 8. Round-23 P1-NEW-02: non-prunable winning .json.gz MUST NOT be re-downloaded or promoted to prunable=true by recoverUnverifiedMigratedGzipSnapshot() ---
+            val serverRecDiv = FakePikPakServer()
+            val anchorRecDiv = serverRecDiv.addFolder("VaultRecDiv")
+            val workRecDiv = Files.createTempDirectory("piko-r23-recdiv").toFile()
+            try {
+                val httpRecDiv = serverRecDiv.httpClient()
+                val provRecDiv = serverRecDiv.provider(makeClient(httpRecDiv, acct))
+                val pikoRecDiv = serverRecDiv.addFolder(".piko")
+                val opsRecDiv = serverRecDiv.addFolder(VaultOpsSync.SUBFOLDER_NAME, pikoRecDiv.id)
+                val downloadsRecDiv = AtomicInteger(0)
+                val repoRecDiv = object : PikoDriveRepository(provRecDiv, MemoryPreferences(), durableDatabaseFactory = DesktopPikoTreeDatabaseFactory(workRecDiv)) {
+                    override suspend fun uploadBytes(parentId: String, name: String, bytes: ByteArray): Result<String> = runCatching {
+                        serverRecDiv.addFile(name, parentId, content = bytes).id
+                    }
+                    override suspend fun uploadFile(parentId: String, name: String, sourcePath: kotlinx.io.files.Path, size: Long): Result<String> = runCatching {
+                        val bytes = SystemFileSystem.source(sourcePath).buffered().use { it.readByteArray() }
+                        serverRecDiv.addFile(name, parentId, content = bytes).id
+                    }
+                    override suspend fun downloadToFile(fileId: String, destPath: kotlinx.io.files.Path): Result<Long> {
+                        downloadsRecDiv.incrementAndGet()
+                        return super.downloadToFile(fileId, destPath)
+                    }
+                }
+                val ledgerRecDiv = repoRecDiv.vaultLedger!!
+                try {
+                    val covRD = listOf("actRD-1-111111111111")
+                    val nodePlainA = VaultCheckpointNode("nRD", false, anchorRecDiv.id, "a_old_plain.mp4", 10L, "GRD", createdAt = 100L, updatedAt = 200L, updatedClock = 200L, updatedActor = "X")
+                    // GZIP B wins EVERY tie-break field on nRD, so merge(A, B) produces the EXACT SAME checkpoint digest as B!
+                    val nodeGzB = VaultCheckpointNode("nRD", false, anchorRecDiv.id, "zz_gz_winner.mp4", 10L, "GRD", createdAt = 100L, updatedAt = 200L, updatedClock = 200L, updatedActor = "X")
+                    val snapPlainA = VaultCheckpointSnapshot(1, 800L, "actA", 800L, covRD, covRD, listOf(nodePlainA), AccountVaultLedger.computeSnapshotDigest(800L, "actA", covRD, covRD, listOf(nodePlainA)))
+                    val snapGzB = VaultCheckpointSnapshot(1, 800L, "actZ", 800L, covRD, covRD, listOf(nodeGzB), AccountVaultLedger.computeSnapshotDigest(800L, "actZ", covRD, covRD, listOf(nodeGzB)))
+                    val namePlainA = "${VaultOpsSync.SNAPSHOT_PREFIX}0000000000000800-actA-${snapPlainA.digest.take(12)}.json"
+                    val nameGzB = "${VaultOpsSync.SNAPSHOT_PREFIX}0000000000000800-actZ-${snapGzB.digest.take(12)}.json.gz"
+                    val bytesPlainA = AccountVaultLedger.encodeSnapshot(snapPlainA).encodeToByteArray()
+                    val pPlainA = kotlinx.io.files.Path(tmpDir.resolve("rdA.json").absolutePath)
+                    SystemFileSystem.sink(pPlainA).buffered().use { it.write(bytesPlainA) }
+                    val pGzB = kotlinx.io.files.Path(tmpDir.resolve("rdB.json.gz").absolutePath)
+                    openGzipFileSink(pGzB).buffered().use { it.write(AccountVaultLedger.encodeSnapshot(snapGzB).encodeToByteArray()) }
+                    val bytesGzB = SystemFileSystem.source(pGzB).buffered().use { it.readByteArray() }
+
+                    val remPlainA = serverRecDiv.addFile(namePlainA, opsRecDiv.id, content = bytesPlainA)
+                    val remGzB = serverRecDiv.addFile(nameGzB, opsRecDiv.id, content = bytesGzB)
+                    // Pre-verify plainA locally (matching step 1 of Codex P1-NEW-02 sequence)
+                    ledgerRecDiv.applyCheckpointSnapshotFile(acct, pPlainA, remoteFileName = namePlainA, remoteFileId = remPlainA.id, remoteSizeBytes = bytesPlainA.size.toLong()).getOrThrow()
+
+                    // Run 3 consecutive syncs WITH autoMigrateUncompressedSnapshot = true!
+                    val syncRecDiv = VaultOpsSync(provRecDiv, repoRecDiv, scope, MutableStateFlow(true), pushDelayMs = 50_000L, compactionThreshold = 512, useGzipSnapshots = true, autoMigrateUncompressedSnapshot = true)
+                    downloadsRecDiv.set(0)
+                    assertTrue(syncRecDiv.syncNow())
+                    assertEquals(1, downloadsRecDiv.get(), "P1-NEW-02: round 1 must download divergent gzB exactly ONCE (NOT re-download in recoverUnverifiedMigratedGzipSnapshot!)")
+                    assertTrue(syncRecDiv.syncNow())
+                    assertTrue(syncRecDiv.syncNow())
+                    assertEquals(1, downloadsRecDiv.get(), "P1-NEW-02: rounds 2 & 3 must NOT re-download non-prunable winning gzB")
+                    assertTrue(ledgerRecDiv.isSnapshotMarkedNonPrunable(acct, remGzB.id, nameGzB, bytesGzB.size.toLong()), "gzB must remain marked non-prunable")
+                    assertFalse(ledgerRecDiv.isRemoteSnapshotPhysicallyVerified(acct, remGzB.id, nameGzB, bytesGzB.size.toLong()), "non-prunable gzB must NEVER be promoted to authorize pruning")
+                    val remainingRdIds = serverRecDiv.children(opsRecDiv.id).map { it.id }.toSet()
+                    assertTrue(remPlainA.id in remainingRdIds && remGzB.id in remainingRdIds, "P1-NEW-02: legacy plainA MUST NOT be pruned by a divergent non-prunable gzB!")
+                } finally {
+                    repoRecDiv.durableStore?.close()
+                }
+            } finally {
+                workRecDiv.deleteRecursively()
+            }
+
+            // --- 9. Round-23 P3-01: anomalous null vs empty deletedActor tie-break is strictly commutative ---
+            val tombNull = VaultCheckpointNode("nTomb", false, "real:p", "t.mp4", 1L, "GT", createdAt = 1L, updatedAt = 10L, updatedClock = 10L, updatedActor = "X", deletedAt = 20L, deletedClock = 20L, deletedActor = null)
+            val tombEmpty = tombNull.copy(deletedActor = "")
+            assertEquals(
+                AccountVaultLedger.mergeCheckpointNodes(tombNull, tombEmpty),
+                AccountVaultLedger.mergeCheckpointNodes(tombEmpty, tombNull),
+                "P3-01: null vs empty deletedActor merge must be commutative",
+            )
         } finally {
             work1.deleteRecursively()
             work2.deleteRecursively()

@@ -44,7 +44,6 @@ private const val REAL_PARENT_PREFIX = "real:"
 private const val META_KEY_STATS_VERSION = "stats_schema_version"
 private const val META_KEY_APPLIED_SNAPSHOTS = "applied_snapshot_files"
 private const val META_KEY_VERIFIED_REMOTE_SNAPSHOTS = "verified_remote_snapshots_v1"
-private const val META_KEY_CHECKPOINT_NODES_DIGEST = "checkpoint_nodes_digest_v1"
 private const val CURRENT_STATS_VERSION = "1"
 private const val MAX_TRACKED_APPLIED_SNAPSHOTS = 128
 private const val MAX_TRACKED_VERIFIED_SNAPSHOTS = 128
@@ -2835,20 +2834,17 @@ class AccountVaultLedger(
                     val currentMeta = loadCheckpointMetaInDb(db)
                     val currentCovered = currentMeta?.coveredBatchIds?.toHashSet().orEmpty()
                     val incomingCovered = header.coveredBatchIds.toHashSet()
-                    if (currentMeta != null && incomingCovered.all { it in currentCovered }) {
-                        // P1-NEW-02 guard: when coveredBatchIds are EQUAL (same size), verify
-                        // canonical node-state digest matches before marking skippedAsCovered;
-                        // if node states diverged due to out-of-order replay, merge conflict-free
-                        // instead of authorizing deletion of the divergent snapshot!
-                        val equalCoveredSet = incomingCovered.size == currentCovered.size
-                        val nodeStatesIdentical = if (!equalCoveredSet) {
-                            true
-                        } else {
-                            val stagedNodesDigest = computeNodesOnlyDigestFromTableInTx(db, "vault_checkpoint_staging")
-                            val currentNodesDigest = getOrComputeCheckpointNodesOnlyDigestInTx(db, currentMeta)
-                            stagedNodesDigest.equals(currentNodesDigest, ignoreCase = true)
-                        }
-                        if (nodeStatesIdentical) {
+                    val incomingSubsetOfCurrent = currentMeta != null && incomingCovered.all { it in currentCovered }
+                    if (incomingSubsetOfCurrent) {
+                        // P1-NEW-01 universal dominance guard (covers BOTH equal coveredBatchIds
+                        // AND strict subset coveredBatchIds): skip as covered and authorize pruning
+                        // ONLY when every node in staging is already dominated by vault_checkpoint_nodes
+                        // under the commutative/associative join mergeCheckpointNodes().
+                        val equalCoveredSameDigest = incomingCovered.size == currentCovered.size &&
+                            header.digest.equals(currentMeta.digest, ignoreCase = true)
+                        val dominatedByCurrent = equalCoveredSameDigest ||
+                            isTableDominatedByTableInTx(db, "vault_checkpoint_staging", "vault_checkpoint_nodes")
+                        if (dominatedByCurrent) {
                             skippedAsCovered = true
                             db.execute("DELETE FROM vault_checkpoint_staging")
                             if (remoteFileName != null) {
@@ -2861,7 +2857,7 @@ class AccountVaultLedger(
                         }
                         PikoLog.w(
                             LEDGER_TAG,
-                            "Detected divergent node state for equal coveredBatchIds snapshot ($remoteFileName); merging conflict-free without authorizing pruning",
+                            "Detected non-dominated node state for covered snapshot ($remoteFileName, incomingBatches=${incomingCovered.size}, currentBatches=${currentCovered.size}); merging deterministically without authorizing pruning",
                         )
                     }
 
@@ -2874,16 +2870,13 @@ class AccountVaultLedger(
                         leafBatchIds = header.leafBatchIds,
                         digest = header.digest,
                     )
-                    val divergentEqualCovered = currentMeta != null &&
-                        incomingCovered.size == currentCovered.size &&
-                        incomingCovered.all { it in currentCovered }
                     promoteReport = commitStagedCheckpointInTx(
                         db = db,
                         currentMeta = currentMeta,
                         incomingMeta = incomingMeta,
                         remoteFileName = remoteFileName,
-                        verifiedRecord = if (divergentEqualCovered) verifiedRecord?.copy(prunable = false) else verifiedRecord,
-                        forceMerge = divergentEqualCovered,
+                        verifiedRecord = if (incomingSubsetOfCurrent) verifiedRecord?.copy(prunable = false) else verifiedRecord,
+                        forceMerge = incomingSubsetOfCurrent,
                     )
                 }
 
@@ -2915,10 +2908,11 @@ class AccountVaultLedger(
      * and interrupted migration recovery). Streams [filePath] into SQLite staging and requires:
      * 1. `header.coveredBatchIds` are all in [coveredSet];
      * 2. Full canonical snapshot digest matches `header.digest`;
-     * 3. When `header.coveredBatchIds.size == coveredSet.size` (equal covered set), canonical
-     *    nodes-only digest MUST equal the reference table's nodes-only digest (blocking deletion
-     *    of any divergent equal-covered snapshot);
-     * 4. Optionally persists a `prunable = true` [VerifiedRemoteSnapshot] entry once verified.
+     * 3. EVERY node in staging is dominated by the reference table (`vault_nodes` or
+     *    `vault_checkpoint_nodes`) under [mergeCheckpointNodes] — covering BOTH equal-covered
+     *    AND strict-subset snapshots so no divergent state can ever be pruned unmerged;
+     * 4. Optionally persists a `prunable = true` [VerifiedRemoteSnapshot] entry once verified
+     *    (monotonic non-prunable guard inside [recordVerifiedRemoteSnapshotInTx] still applies).
      */
     suspend fun verifySnapshotFileStrictlyCoveredBy(
         account: String,
@@ -2951,19 +2945,13 @@ class AccountVaultLedger(
                             leafBatchIds = header.leafBatchIds,
                         )
                         if (expected.equals(header.digest, ignoreCase = true)) {
-                            val equalCoveredSet = header.coveredBatchIds.toHashSet().size == coveredSet.size
-                            val nodesMatch = if (!equalCoveredSet) {
-                                true
-                            } else {
-                                val stagedNodesDigest = computeNodesOnlyDigestFromTableInTx(db, "vault_checkpoint_staging")
-                                val refNodesDigest = if (useActiveNodesAsReference) {
-                                    computeNodesOnlyDigestFromTableInTx(db, "vault_nodes")
-                                } else {
-                                    loadCheckpointMetaInDb(db)?.let { getOrComputeCheckpointNodesOnlyDigestInTx(db, it) }
-                                }
-                                refNodesDigest != null && stagedNodesDigest.equals(refNodesDigest, ignoreCase = true)
-                            }
-                            if (nodesMatch) {
+                            val refTable = if (useActiveNodesAsReference) "vault_nodes" else "vault_checkpoint_nodes"
+                            val exactSameCheckpoint = !useActiveNodesAsReference &&
+                                header.coveredBatchIds.toHashSet().size == coveredSet.size &&
+                                loadCheckpointMetaInDb(db)?.digest.equals(header.digest, ignoreCase = true)
+                            val dominated = exactSameCheckpoint ||
+                                isTableDominatedByTableInTx(db, "vault_checkpoint_staging", refTable)
+                            if (dominated) {
                                 covered = true
                                 if (!recordRemoteFileId.isNullOrBlank() &&
                                     !recordRemoteFileName.isNullOrBlank() &&
@@ -3205,12 +3193,32 @@ class AccountVaultLedger(
     ): PromoteReport {
         val currentCovered = currentMeta?.coveredBatchIds?.toHashSet().orEmpty()
         val incomingCovered = incomingMeta.coveredBatchIds.toHashSet()
+        var effectiveVerifiedRecord = verifiedRecord
         val chosenMeta = when {
             forceMerge && currentMeta != null -> mergeStagedCheckpointInTx(db, currentMeta, incomingMeta)
-            currentMeta == null || currentMeta.coveredBatchIds.all { it in incomingCovered } -> {
+            currentMeta == null -> {
                 db.execute("DELETE FROM vault_checkpoint_nodes")
                 db.execute("INSERT INTO vault_checkpoint_nodes SELECT * FROM vault_checkpoint_staging")
                 incomingMeta
+            }
+            currentMeta.coveredBatchIds.all { it in incomingCovered } -> {
+                // Reverse P1-NEW-01 guard: only overwrite local checkpoint directly when incoming
+                // strictly dominates every local checkpoint node; otherwise deterministically merge
+                // so local winning tie-break state is never clobbered by a larger batch set!
+                val incomingDominatesCurrent = currentMeta.digest.equals(incomingMeta.digest, ignoreCase = true) ||
+                    isTableDominatedByTableInTx(db, "vault_checkpoint_nodes", "vault_checkpoint_staging")
+                if (incomingDominatesCurrent) {
+                    db.execute("DELETE FROM vault_checkpoint_nodes")
+                    db.execute("INSERT INTO vault_checkpoint_nodes SELECT * FROM vault_checkpoint_staging")
+                    incomingMeta
+                } else {
+                    PikoLog.w(
+                        LEDGER_TAG,
+                        "Incoming superset snapshot ($remoteFileName) does not dominate local checkpoint nodes; merging deterministically and marking non-prunable",
+                    )
+                    effectiveVerifiedRecord = effectiveVerifiedRecord?.copy(prunable = false)
+                    mergeStagedCheckpointInTx(db, currentMeta, incomingMeta)
+                }
             }
             incomingMeta.coveredBatchIds.all { it in currentCovered } -> currentMeta
             else -> mergeStagedCheckpointInTx(db, currentMeta, incomingMeta)
@@ -3221,8 +3229,8 @@ class AccountVaultLedger(
         if (remoteFileName != null) {
             recordAppliedSnapshotFileInTx(db, remoteFileName)
         }
-        if (verifiedRecord != null) {
-            recordVerifiedRemoteSnapshotInTx(db, verifiedRecord)
+        if (effectiveVerifiedRecord != null) {
+            recordVerifiedRemoteSnapshotInTx(db, effectiveVerifiedRecord)
         }
 
         val leafSet = chosenMeta.leafBatchIds.toHashSet()
@@ -4153,13 +4161,25 @@ class AccountVaultLedger(
 
     private fun recordVerifiedRemoteSnapshotInTx(db: PikoTreeDatabase, record: VerifiedRemoteSnapshot) {
         val current = loadVerifiedRemoteSnapshotsInDb(db).toMutableList()
-        current.removeAll { it.fileId == record.fileId }
-        current.add(record)
-        val trimmed = if (current.size > MAX_TRACKED_VERIFIED_SNAPSHOTS) {
-            current.takeLast(MAX_TRACKED_VERIFIED_SNAPSHOTS)
-        } else {
-            current
+        // P1-NEW-02 monotonic guard: never allow routine re-verification to silently promote a
+        // physical snapshot that was previously marked non-prunable (`prunable == false`) back to
+        // `prunable == true`.
+        val existingNonPrunable = current.any { v ->
+            !v.prunable &&
+                v.fileId == record.fileId &&
+                v.fileName == record.fileName &&
+                v.sizeBytes == record.sizeBytes &&
+                (record.contentHash.isBlank() || v.contentHash.isBlank() || v.contentHash.equals(record.contentHash, ignoreCase = true))
         }
+        val effectiveRecord = if (existingNonPrunable) record.copy(prunable = false) else record
+        current.removeAll { it.fileId == effectiveRecord.fileId }
+        current.add(effectiveRecord)
+        // P2-02 eviction protection: retain unresolved non-prunable records ahead of ordinary
+        // prunable entries so routine sync traffic never evicts divergence guards.
+        val nonPrunable = current.filter { !it.prunable }.takeLast(MAX_TRACKED_VERIFIED_SNAPSHOTS)
+        val keepPrunable = (MAX_TRACKED_VERIFIED_SNAPSHOTS - nonPrunable.size).coerceAtLeast(0)
+        val prunable = current.filter { it.prunable }.takeLast(keepPrunable)
+        val trimmed = nonPrunable + prunable
         db.execute(
             "INSERT OR REPLACE INTO vault_ledger_meta(key, value) VALUES (?, ?)",
             listOf(META_KEY_VERIFIED_REMOTE_SNAPSHOTS, json.encodeToString(verifiedSnapshotListSerializer, trimmed)),
@@ -4228,37 +4248,59 @@ class AccountVaultLedger(
         withCheckpointNodesCursor(db, tableName, "ORDER BY node_id ASC", consumer)
     }
 
-    private fun computeNodesOnlyDigestFromTableInTx(
-        db: PikoTreeDatabase,
-        tableName: String,
-    ): String = VaultSnapshotStreaming.computeNodesOnlyDigestStreaming { consumer ->
-        withCheckpointNodesCursor(db, tableName, "ORDER BY node_id ASC", consumer)
-    }
-
     /**
-     * P2-02 optimization: caches the canonical nodes-only digest of `vault_checkpoint_nodes` in
-     * `vault_ledger_meta` keyed by `meta.digest`, avoiding redundant full-table scans on large
-     * million-node vaults when verifying equal-covered snapshots or recovery state.
+     * Streamingly verifies whether EVERY node in [sourceTable] is already dominated by
+     * [targetTable] under the commutative/associative join [mergeCheckpointNodes], i.e.:
+     * `for all s in sourceTable: target[s.nodeId] != null && mergeCheckpointNodes(target, s) == target`.
+     *
+     * Uses a single SQLite PRIMARY-KEY `LEFT JOIN` that skips byte-identical rows in native C,
+     * holding O(1) JVM heap and short-circuiting on the first non-dominated node.
      */
-    private fun getOrComputeCheckpointNodesOnlyDigestInTx(
+    private fun isTableDominatedByTableInTx(
         db: PikoTreeDatabase,
-        meta: VaultCheckpointMeta,
-    ): String {
-        val prefix = "${meta.digest}|"
-        val cached = db.scalarString(
-            "SELECT value FROM vault_ledger_meta WHERE key = ?",
-            listOf(META_KEY_CHECKPOINT_NODES_DIGEST),
-        )
-        if (cached != null && cached.startsWith(prefix, ignoreCase = true)) {
-            val value = cached.substring(prefix.length)
-            if (value.isNotBlank()) return value
+        sourceTable: String,
+        targetTable: String,
+    ): Boolean {
+        db.query(
+            """
+            SELECT s.node_id, s.kind, s.parent_ref, s.name, s.size, s.gcid, s.source, s.meta_json, s.restored_file_id,
+                   s.created_at, s.updated_at, s.updated_clock, s.updated_actor, s.deleted_at, s.deleted_clock, s.deleted_actor,
+                   t.node_id, t.kind, t.parent_ref, t.name, t.size, t.gcid, t.source, t.meta_json, t.restored_file_id,
+                   t.created_at, t.updated_at, t.updated_clock, t.updated_actor, t.deleted_at, t.deleted_clock, t.deleted_actor
+            FROM $sourceTable s
+            LEFT JOIN $targetTable t ON t.node_id = s.node_id
+            WHERE t.node_id IS NULL
+               OR s.kind != t.kind
+               OR s.parent_ref != t.parent_ref
+               OR s.name != t.name
+               OR s.size != t.size
+               OR s.gcid != t.gcid
+               OR IFNULL(s.source, '') != IFNULL(t.source, '')
+               OR (s.source IS NULL) != (t.source IS NULL)
+               OR IFNULL(s.meta_json, '') != IFNULL(t.meta_json, '')
+               OR (s.meta_json IS NULL) != (t.meta_json IS NULL)
+               OR IFNULL(s.restored_file_id, '') != IFNULL(t.restored_file_id, '')
+               OR (s.restored_file_id IS NULL) != (t.restored_file_id IS NULL)
+               OR s.created_at != t.created_at
+               OR s.updated_at != t.updated_at
+               OR s.updated_clock != t.updated_clock
+               OR s.updated_actor != t.updated_actor
+               OR IFNULL(s.deleted_at, -1) != IFNULL(t.deleted_at, -1)
+               OR (s.deleted_at IS NULL) != (t.deleted_at IS NULL)
+               OR IFNULL(s.deleted_clock, -1) != IFNULL(t.deleted_clock, -1)
+               OR (s.deleted_clock IS NULL) != (t.deleted_clock IS NULL)
+               OR IFNULL(s.deleted_actor, '') != IFNULL(t.deleted_actor, '')
+               OR (s.deleted_actor IS NULL) != (t.deleted_actor IS NULL)
+            """.trimIndent(),
+        ).use { cursor ->
+            while (cursor.next()) {
+                if (cursor.string(16) == null) return false
+                val src = parseCheckpointNodeRow(cursor, 0) ?: return false
+                val dst = parseCheckpointNodeRow(cursor, 16) ?: return false
+                if (!isNodeCausallyDominatedBy(dst, src)) return false
+            }
         }
-        val computed = computeNodesOnlyDigestFromTableInTx(db, "vault_checkpoint_nodes")
-        db.execute(
-            "INSERT OR REPLACE INTO vault_ledger_meta(key, value) VALUES (?, ?)",
-            listOf(META_KEY_CHECKPOINT_NODES_DIGEST, "$prefix$computed"),
-        )
-        return computed
+        return true
     }
 
     private fun withCheckpointNodesCursor(
@@ -4537,25 +4579,25 @@ class AccountVaultLedger(
         }
     }
 
-    private fun parseNodeRow(cursor: PikoTreeCursor): NodeRecord? {
-        val nodeId = cursor.string(0) ?: return null
-        val kind = cursor.string(1) ?: return null
-        val parentRef = cursor.string(2) ?: return null
-        val name = cursor.string(3) ?: return null
-        val size = cursor.long(4) ?: 0L
-        val gcid = cursor.string(5).orEmpty()
-        val source = cursor.string(6)
-        val meta = cursor.string(7)?.takeIf { it.isNotBlank() }?.let {
+    private fun parseNodeRow(cursor: PikoTreeCursor, offset: Int = 0): NodeRecord? {
+        val nodeId = cursor.string(offset + 0) ?: return null
+        val kind = cursor.string(offset + 1) ?: return null
+        val parentRef = cursor.string(offset + 2) ?: return null
+        val name = cursor.string(offset + 3) ?: return null
+        val size = cursor.long(offset + 4) ?: 0L
+        val gcid = cursor.string(offset + 5).orEmpty()
+        val source = cursor.string(offset + 6)
+        val meta = cursor.string(offset + 7)?.takeIf { it.isNotBlank() }?.let {
             runCatching { json.decodeFromString(VaultMediaMeta.serializer(), it) }.getOrNull()
         }
-        val restoredFileId = cursor.string(8)
-        val createdAt = cursor.long(9) ?: 0L
-        val updatedAt = cursor.long(10) ?: createdAt
-        val updatedClock = cursor.long(11) ?: 0L
-        val updatedActor = cursor.string(12).orEmpty()
-        val deletedAt = cursor.long(13)
-        val deletedClock = cursor.long(14)
-        val deletedActor = cursor.string(15)
+        val restoredFileId = cursor.string(offset + 8)
+        val createdAt = cursor.long(offset + 9) ?: 0L
+        val updatedAt = cursor.long(offset + 10) ?: createdAt
+        val updatedClock = cursor.long(offset + 11) ?: 0L
+        val updatedActor = cursor.string(offset + 12).orEmpty()
+        val deletedAt = cursor.long(offset + 13)
+        val deletedClock = cursor.long(offset + 14)
+        val deletedActor = cursor.string(offset + 15)
         return NodeRecord(
             nodeId = nodeId,
             isFolder = kind == "FOLDER",
@@ -4576,8 +4618,8 @@ class AccountVaultLedger(
         )
     }
 
-    private fun parseCheckpointNodeRow(cursor: PikoTreeCursor): VaultCheckpointNode? {
-        val n = parseNodeRow(cursor) ?: return null
+    private fun parseCheckpointNodeRow(cursor: PikoTreeCursor, offset: Int = 0): VaultCheckpointNode? {
+        val n = parseNodeRow(cursor, offset) ?: return null
         return VaultCheckpointNode(
             nodeId = n.nodeId,
             isFolder = n.isFolder,
@@ -4941,6 +4983,8 @@ class AccountVaultLedger(
                 clkB,
                 b.deletedActor.orEmpty(),
             ).let { if (it != 0) return it }
+            // P3-01: break ties between anomalous null vs "" deletedActor deterministically.
+            compareNullableString(a.deletedActor, b.deletedActor).let { if (it != 0) return it }
             val atA = a.deletedAt
             val atB = b.deletedAt
             (atA != null).compareTo(atB != null).let { if (it != 0) return it }
@@ -4968,6 +5012,32 @@ class AccountVaultLedger(
                 deletedClock = if (tombstoneWins) delWinner.deletedClock else null,
                 deletedActor = if (tombstoneWins) delWinner.deletedActor else null,
             )
+        }
+
+        /**
+         * Returns `true` iff [target] causally dominates [incoming] with NO unresolved same-stamp
+         * content conflict:
+         * 1. `mergeCheckpointNodes(target, incoming) == target` (merging [incoming] cannot change [target]);
+         * 2. No active-field divergence at an identical `(updatedClock, updatedActor)` stamp;
+         * 3. No tombstone-field divergence at an identical `(deletedClock, deletedActor)` stamp.
+         */
+        internal fun isNodeCausallyDominatedBy(target: VaultCheckpointNode, incoming: VaultCheckpointNode): Boolean {
+            if (target == incoming) return true
+            if (mergeCheckpointNodes(target, incoming) != target) return false
+            if (compareStamp(target.updatedClock, target.updatedActor, incoming.updatedClock, incoming.updatedActor) == 0 &&
+                compareActiveState(target, incoming) != 0
+            ) {
+                return false
+            }
+            val tDelClk = target.deletedClock
+            val iDelClk = incoming.deletedClock
+            if (tDelClk != null && iDelClk != null &&
+                compareStamp(tDelClk, target.deletedActor.orEmpty(), iDelClk, incoming.deletedActor.orEmpty()) == 0 &&
+                compareDeleteState(target, incoming) != 0
+            ) {
+                return false
+            }
+            return true
         }
     }
 }
